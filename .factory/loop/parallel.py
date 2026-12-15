@@ -24,7 +24,10 @@ import re
 import os
 import subprocess
 import signal
+import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Event, Thread
 from typing import Any
 
 # ─── Data structures ──────────────────────────────────────────────────
@@ -78,11 +81,14 @@ def invoke_subagent(
     approve: bool = True,
     harness_cmd: str = "pi2",
     no_tools: bool = False,
+    *, progress_label: str = '', heartbeat_s: float = 30,
 ) -> tuple[str, int, str, str]:
     """Invoke a single subagent via the configured harness command.
 
     Returns ``(name, exit_code, stdout, stderr)``.
     """
+    if heartbeat_s <= 0:
+        raise ValueError('heartbeat_s must be positive')
     name = Path(prompt_path).stem
     try:
         prompt_text = Path(prompt_path).read_text(encoding="utf-8")
@@ -112,15 +118,41 @@ def invoke_subagent(
             cwd=str(cwd) if cwd else None,
             start_new_session=True,
         )
+        started = time.monotonic()
+        done = Event()
+
+        def progress(status: str) -> None:
+            if progress_label:
+                elapsed = int(time.monotonic() - started)
+                print(f'  [{elapsed:>4}s/{timeout}s] {progress_label} pid={proc.pid}: {status}',
+                      file=sys.stderr, flush=True)
+
+        def heartbeat() -> None:
+            while not done.wait(heartbeat_s):
+                progress('waiting')
+
+        progress(f'started ({provider}/{model})')
+        monitor = Thread(target=heartbeat, daemon=True) if progress_label else None
+        if monitor:
+            monitor.start()
         try:
+            # On Python 3.12, retrying communicate() after a short timeout
+            # can strand unwritten stdin. Only the actual deadline interrupts I/O.
             stdout, stderr = proc.communicate(input=full_input, timeout=timeout)
         except subprocess.TimeoutExpired:
             try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                os.killpg(proc.pid, signal.SIGKILL)  # start_new_session=True
             except (ProcessLookupError, PermissionError):
                 proc.kill()
             stdout, stderr = proc.communicate()
-            return name, 124, stdout or "", stderr or f"subagent {name} timed out after {timeout}s"
+            progress('timed out (exit 124)')
+            return name, 124, stdout or '', stderr or f'subagent {name} timed out after {timeout}s'
+        finally:
+            done.set()
+            if monitor:
+                monitor.join()
+        status = 'finished' if proc.returncode == 0 else 'failed'
+        progress(f'{status} (exit {proc.returncode})')
     except OSError as exc:
         return name, 127, "", f"subagent {name} failed: {exc}"
 
@@ -186,7 +218,7 @@ def run_parallel(
             fut = pool.submit(
                 invoke_subagent,
                 prompt, ctx, sa_provider, sa_model, sa_timeout, cwd, approve,
-                harness_cmd,
+                harness_cmd, progress_label=name,
             )
             future_map[fut] = name
 

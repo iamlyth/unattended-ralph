@@ -571,6 +571,7 @@ def run_implementation_phase(
             dev_provider, dev_model,
             timeout, cwd=root, approve=True,
             harness_cmd=harness_cmd,
+            progress_label=f"{label}: {dev.get('name', 'developer')}",
         )
         all_dev_results.append(SubagentResult(
             name=name, success=exit_code == 0,
@@ -625,7 +626,7 @@ def run_implementation_phase(
             dev["prompt"], ctx,
             dev_provider, dev_model,
             dev_timeout, cwd=wt_path, approve=True,
-            harness_cmd=harness_cmd,
+            harness_cmd=harness_cmd, progress_label=f'{label}: {dev_name}',
         )
         return SubagentResult(
             name=dev_name, success=exit_code == 0,
@@ -723,7 +724,7 @@ def run_implementation_phase(
         int_provider, int_model,
         int_timeout, cwd=root, approve=False,
         harness_cmd=harness_cmd,
-        no_tools=True,
+        no_tools=True, progress_label=f'{label}: integration judge',
     )
 
     if judge_exit != 0:
