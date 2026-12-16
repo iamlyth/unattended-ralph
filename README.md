@@ -256,13 +256,19 @@ Each developer gets a **real, isolated git worktree** where they can edit,
 build, and test independently. The harness collects `git diff` from each
 worktree as a patch.
 
-The **judge** (a separate model, running with `--no-tools`) evaluates all 3
-patches inline in a single API call and selects the best one. The **harness**
-(Python, no model) then applies the selected patch, runs verification, and
-commits — in seconds, not hours.
+The **judge** (a separate model, running with `--no-tools`) evaluates the
+submitted patches and selects one. The harness accepts case-insensitive IDs
+on explicit `SELECTED:` and `FALLBACK:` lines, including bold and inline-code
+formatting. It never infers a decision from commentary or applies an unknown ID.
 
-If the selected patch fails verification, the harness automatically tries the
-fallback approaches in order. If all fail, the task is marked blocked.
+A malformed answer gets one judge-only retry using the same patches. A second
+invalid decision or a failed judge process ends the campaign with
+`infrastructure_failure`. The task remains available on restart, even if the
+judge failed during repair.
+
+The **harness** applies and verifies ranked candidates in order and commits
+a verified patch. Only after verification and audit does the ledger record
+completion. Exhausted verification attempts still block the task.
 
 ## Roles
 

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -515,11 +516,36 @@ def _collect_patch(wt_path: str, base_commit: str, root: Path,
     return result.stdout.decode("utf-8", errors="replace")
 
 
+class JudgeError(RuntimeError):
+    """The judge did not return a usable decision; verification has not run."""
+
+
+def _parse_judge_order(answer: str, available: set[str]) -> list[str]:
+    """Accept explicit decision lines, never infer a winner from commentary."""
+    fields = {}
+    for line in answer.splitlines():
+        plain = line.strip().replace('**', '').replace('`', '').casefold()
+        match = re.fullmatch(r'(?:[-*]\s+)?(selected|fallback)\s*:\s*(.*)', plain)
+        if not match:
+            continue
+        field, value = match.groups()
+        if field in fields:
+            raise ValueError(f'duplicate {field.upper()} line')
+        fields[field] = value
+    if 'selected' not in fields:
+        raise ValueError('missing SELECTED line')
+    choices = [fields['selected']]
+    if 'fallback' in fields:
+        choices.extend(item.strip() for item in fields['fallback'].split(','))
+    if any(choice not in available for choice in choices):
+        raise ValueError('invalid or unavailable approach')
+    return list(dict.fromkeys(choices))
+
+
 def run_implementation_phase(
     roles: dict, config: dict, args,
     task: Task, root: Path,
     runners: list = None,
-    plan = None,
     repair_context: str = "",
     verification_output: str = "",
 ) -> tuple[str, list[SubagentResult]]:
@@ -695,83 +721,51 @@ def run_implementation_phase(
     int_provider = impl_cfg.get("integration_provider") or args.provider
     int_timeout = int(impl_cfg.get("integration_timeout", timeout))
 
-    # Read patch contents and include them in the judge's prompt (no tools needed)
-    approach_models = {dev.get("name", "").replace("approach-", ""): dev.get("model", args.model)
+    # Match only submitted patches. Never use judge output as a file path.
+    patch_map = {Path(pf).stem.casefold(): pf for pf in patch_files}
+    if len(patch_map) != len(patch_files):
+        raise JudgeError(f'{label}: ambiguous patch identifiers')
+    approach_models = {dev['name'].casefold(): _resolve_model(dev, args.model)
                        for dev in developers}
-    patch_contents = ""
-    for pf in patch_files:
-        pfname = Path(pf).stem
-        pmodel = approach_models.get(pfname.replace("approach-", ""), "unknown")
+    patch_contents = ''
+    for name, path in patch_map.items():
         try:
-            content = Path(pf).read_text(encoding="utf-8")
-            if len(content) > 20000:
-                content = content[:20000] + "\n... (truncated)\n"
-            patch_contents += f"\n### {pfname} ({pmodel})\n```diff\n{content}\n```\n"
-        except OSError:
-            patch_contents += f"\n### {pfname} ({pmodel})\n(patch not readable)\n"
+            content = Path(path).read_text(encoding='utf-8')
+        except OSError as exc:
+            raise JudgeError(f'{label}: cannot read patch for {name}') from exc
+        if len(content) > 20000:
+            content = content[:20000] + '\n... (truncated)\n'
+        patch_contents += f'\n### {name} ({approach_models[name]})\n```diff\n{content}\n```\n'
 
-    # Run judge with NO TOOLS — patches are in the prompt, single API call
-    judge_name, judge_exit, judge_stdout, judge_stderr = invoke_subagent(
-        integration_prompt,
-        f"## Task\n\n{excerpt}\n\n"
-        f"## Developer Patches\n\n"
-        f"{len(patch_files)} developer(s) independently implemented "
-        f"this task. Their patches are below:\n"
-        f"{patch_contents}\n\n"
-        f"Read the patches, evaluate against acceptance criteria, "
-        f"and pick the best one.\n"
-        f"Print SELECTED: approach-X as your last line.\n",
-        int_provider, int_model,
-        int_timeout, cwd=root, approve=False,
-        harness_cmd=harness_cmd,
-        no_tools=True, progress_label=f'{label}: integration judge',
+    # A format error gets one retry by the same judge, not another developer round.
+    judge_context = (
+        f'## Task\n\n{excerpt}\n\n## Developer Patches\n{patch_contents}\n\n'
+        f'Available candidates: {", ".join(patch_map)}. Use only these exact identifiers.\n'
+        'Return a SELECTED: line first, then a FALLBACK: line ranking the remaining '
+        'candidates, if any. No explanation or Markdown.\n'
     )
-
-    if judge_exit != 0:
-        print(f"  {label}: judge failed (exit {judge_exit})",
-              file=sys.stderr)
-        if judge_stderr:
-            print(f"  {label}: judge stderr: {judge_stderr[:300]}",
-                  file=sys.stderr)
-        return "", all_dev_results
-
-    # Parse the judge's selection
-    import re as _re
-    selected_match = _re.search(r'SELECTED:\s*approach-([a-z])', judge_stdout or "")
-    fallback_match = _re.search(r'FALLBACK:\s*(.+)', judge_stdout or "")
-
-    if not selected_match:
-        print(f"  {label}: judge did not output SELECTED line",
-              file=sys.stderr)
-        print(f"  {label}: judge output: {(judge_stdout or '')[:300]}",
-              file=sys.stderr)
-        return "", all_dev_results
-
-    # Build ordered list of approaches to try (selected first, then fallbacks)
-    selected_approach = selected_match.group(1)
-    approach_order = [selected_approach]
-    if fallback_match:
-        for fb in fallback_match.group(1).split(","):
-            fb = fb.strip().replace("approach-", "")
-            if fb and fb not in approach_order:
-                approach_order.append(fb)
-
-    # Map approach letters to patch files and model names
-    patch_map = {}
-    for pf in patch_files:
-        letter = Path(pf).stem.replace("approach-", "")
-        patch_map[letter] = pf
-    approach_models = {dev.get("name", "").replace("approach-", ""): dev.get("model", args.model)
-                       for dev in developers}
+    for judge_attempt in range(2):
+        _, judge_exit, answer, _ = invoke_subagent(
+            integration_prompt, judge_context, int_provider, int_model, int_timeout,
+            cwd=root, approve=False, harness_cmd=harness_cmd, no_tools=True,
+            progress_label=f'{label}: integration judge',
+        )
+        if judge_exit != 0:
+            raise JudgeError(f'{label}: judge {int_provider}/{int_model} failed (exit {judge_exit})')
+        try:
+            approach_order = _parse_judge_order(answer, set(patch_map))
+            break
+        except ValueError as exc:
+            if judge_attempt:
+                raise JudgeError(f'{label}: invalid judge decision after retry: {exc}') from exc
+            print(f'  {label}: {exc}; retrying judge only', file=sys.stderr)
+            judge_context += f'Previous response rejected: {exc}. Return only the decision lines.\n'
 
     # Try patches in order: apply, verify, commit
-    for approach_letter in approach_order:
-        if approach_letter not in patch_map:
-            continue
-
-        patch_file = patch_map[approach_letter]
-        model_name = approach_models.get(approach_letter, "unknown")
-        print(f"  {label}: applying approach-{approach_letter} ({model_name})",
+    for approach in approach_order:
+        patch_file = patch_map[approach]
+        model_name = approach_models[approach]
+        print(f"  {label}: applying {approach} ({model_name})",
               file=sys.stderr)
 
         # Apply the patch
@@ -780,7 +774,7 @@ def run_implementation_phase(
             cwd=str(root), capture_output=True, timeout=30,
         )
         if apply_result.returncode != 0:
-            print(f"  {label}: git apply failed for approach-{approach_letter}",
+            print(f"  {label}: git apply failed for {approach}",
                   file=sys.stderr)
             continue
 
@@ -794,7 +788,7 @@ def run_implementation_phase(
         )
 
         if vresult.exit_code != 0:
-            print(f"  {label}: verification failed for approach-{approach_letter} "
+            print(f"  {label}: verification failed for {approach} "
                   f"(exit {vresult.exit_code})",
                   file=sys.stderr)
             subprocess.run(["git", "checkout", "--", "."], cwd=str(root),
@@ -804,18 +798,13 @@ def run_implementation_phase(
             continue
 
         # Verification passed
-        print(f"  {label}: approach-{approach_letter} verified on {vresult.runner}",
+        print(f"  {label}: {approach} verified on {vresult.runner}",
               file=sys.stderr)
-        task.status = "completed"
-        task.evidence = (f"verification exit {vresult.exit_code} "
-                        f"on {vresult.runner}")
-        if plan:
-            PLAN_PATH.write_text(dump(plan), encoding="utf-8")
         for f in patches_dir.glob("*.patch"):
             f.unlink()
         msg = (f"factory: task {task.id} "
                f"{'repair' if repair_context else 'implementation'} "
-               f"(approach-{approach_letter}, {model_name})")
+               f"({approach}, {model_name})")
         return gitutil.commit_all(root, msg), all_dev_results
 
     # All approaches failed verification
@@ -1090,7 +1079,6 @@ def cmd_run(args, config: dict, env: dict) -> int:
                     commit, dev_results = run_implementation_phase(
                         roles, config, args, task, ROOT,
                         runners=env["runners"],
-                        plan=plan,
                         verification_output=last_voutput,
                     )
                     impl_time_total += time.time() - impl_start
@@ -1159,13 +1147,6 @@ def cmd_run(args, config: dict, env: dict) -> int:
                     print(f"  checkpoint: task {task.id} blocked "
                           f"(verification failed)", file=sys.stderr)
                     continue  # next round, next task
-
-                # Mark task completed in the plan.
-                task.status = "completed"
-                task.evidence = (f"verification exit {vresult.exit_code} "
-                                f"on {vresult.runner}")
-                if plan:
-                    PLAN_PATH.write_text(dump(plan), encoding="utf-8")
 
                 # ── 3. AUDIT ──
                 print(f"  audit: running specialist auditors...",
@@ -1306,6 +1287,13 @@ def cmd_run(args, config: dict, env: dict) -> int:
                         encoding="utf-8",
                     )
 
+                # Only verified, audited work is complete. In particular, a
+                # failed repair judge must leave this task selectable on restart.
+                task.status = "completed"
+                task.evidence = (f"verification exit {vresult.exit_code} "
+                                 f"on {vresult.runner}")
+                PLAN_PATH.write_text(dump(plan), encoding="utf-8")
+
                 # No separate checkpoint commit — the plan file update
                 # will be folded into the next implementation commit via
                 # git add -A. This prevents plan-only commits (noise).
@@ -1367,6 +1355,8 @@ def cmd_run(args, config: dict, env: dict) -> int:
                 except ValueError:
                     pass  # Plan might be corrupt — let next round handle
 
+        except JudgeError as exc:
+            outcome, reason = 'infrastructure_failure', str(exc)
         except KeyboardInterrupt:
             outcome, reason = "interrupted", "process interrupted"
 
