@@ -11,7 +11,7 @@ You are an architecture study subagent. Your job is to understand the codebase s
    - Public interfaces (functions, structs, headers exported)
    - Dependencies on other modules
 3. Identify the build system and how tests are structured.
-4. Note any patterns used (event loops, DBus interfaces, SDL2 rendering, etc.).
+4. Note recurring patterns such as event loops, service interfaces, or rendering pipelines.
 
 ## Output Format
 

@@ -35,9 +35,12 @@ def select(tasks: list, available_capabilities: set[str] | None = None) -> Selec
     # Check for any pending/in_progress tasks at all
     unfinished = [t for t in tasks if t.status in ("pending", "in_progress")]
     if not unfinished:
+        blocked = [str(t.id) for t in tasks if t.status == "blocked"]
+        if blocked:
+            return SelectionResult(status="blocked", reason="Blocked tasks: " + ", ".join(blocked))
         return SelectionResult(
             status="work_exhausted",
-            reason="No pending or in_progress tasks remain",
+            reason="All tasks completed",
         )
 
     # Find eligible tasks

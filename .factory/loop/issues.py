@@ -34,9 +34,10 @@ class Issue:
     auditor: str = ""
     severity: str = "BLOCKER"
     file_refs: list[str] = field(default_factory=list)
-    description: str = ""           # first 200 chars of finding text
+    description: str = ""           # legacy field; never copy review text into history
     status: str = "open"            # open, resolved, escalated
     resolved_round: int | None = None
+    task_id: int | None = None  # unscoped legacy entries never match current task IDs
 
     def matches(self, auditor: str, file_refs: list[str]) -> bool:
         """Check if a new finding matches this issue."""
@@ -69,7 +70,7 @@ class IssueTracker:
         except (json.JSONDecodeError, OSError):
             return
         for issue_data in data.get("issues", []):
-            self.issues.append(Issue(**issue_data))
+            self.issues.append(Issue(**{**issue_data, 'description': ''}))
         # Determine next ID.
         max_num = 0
         for issue in self.issues:
@@ -102,6 +103,7 @@ class IssueTracker:
         self,
         findings: list[Any],
         round_num: int,
+        *, task_id: int | None = None,
     ) -> list[Issue]:
         """Add audit findings from a round to the tracker.
 
@@ -130,13 +132,17 @@ class IssueTracker:
             # Try to match an existing open issue.
             matched = None
             for issue in self.issues:
-                if issue.status != "open":
+                if issue.status != "open" or issue.task_id != task_id:
                     continue
                 if issue.matches(finding.auditor, finding.file_refs):
                     matched = issue
                     break
 
             if matched:
+                # Distinct defects in one review can share a file. They are not
+                # repeated rounds and must not cause an immediate escalation.
+                if matched.id in seen_issue_ids:
+                    continue
                 matched.repeat_count += 1
                 matched.last_round = round_num
                 seen_issue_ids.add(matched.id)
@@ -150,13 +156,13 @@ class IssueTracker:
                 self._next_id += 1
                 new_issue = Issue(
                     id=issue_id,
+                    task_id=task_id,
                     first_round=round_num,
                     last_round=round_num,
                     repeat_count=1,
                     auditor=finding.auditor,
                     severity="BLOCKER",
                     file_refs=finding.file_refs,
-                    description=finding.text[:200],
                 )
                 self.issues.append(new_issue)
                 new_issues.append(new_issue)
@@ -164,9 +170,8 @@ class IssueTracker:
 
         # Mark open issues not seen this round as resolved.
         for issue in self.issues:
-            if (issue.status == "open"
-                    and issue.id not in seen_issue_ids
-                    and issue.last_round < round_num):
+            if (issue.status == "open" and issue.task_id == task_id
+                    and issue.id not in seen_issue_ids):
                 issue.status = "resolved"
                 issue.resolved_round = round_num
 
@@ -204,8 +209,7 @@ class IssueTracker:
                 parts.append(
                     f"- **{issue.id}** ({issue.auditor}, "
                     f"rounds {issue.first_round}–{issue.last_round}, "
-                    f"repeated {issue.repeat_count}×): "
-                    f"{issue.description[:100]}\n"
+                    f"repeated {issue.repeat_count}×)\n"
                     f"  Files: {', '.join(issue.file_refs) or 'none'}\n"
                 )
 
@@ -224,7 +228,7 @@ class IssueTracker:
                     f"- **{issue.id}** ({issue.auditor}): "
                     f"repeated {issue.repeat_count}× across rounds "
                     f"{issue.first_round}–{issue.last_round}\n"
-                    f"  {issue.description[:150]}\n"
+                    f"  Files: {', '.join(issue.file_refs) or 'none'}\n"
                 )
 
         # Recently resolved

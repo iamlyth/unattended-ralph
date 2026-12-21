@@ -6,8 +6,8 @@ release_branch = "main"
 
 [verification]
 command = ["./scripts/verify.sh"]
-clean = ["build"]
-build_command = "rm -rf build && cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug && cmake --build build -j$(nproc)"
+# Optional build step in the verification workspace (local and SSH).
+# build_command = "cmake -B build -S . && cmake --build build"
 
 [harness]
 # The agent CLI command used for subagent invocations.
@@ -20,7 +20,8 @@ command = "pi2"
 default_rounds = 20
 default_attempts = 3
 default_timeout = 259200
-max_repairs = 3
+base_repairs = 3
+max_repairs = 6
 stale_rounds = 3
 escalation_threshold = 3
 

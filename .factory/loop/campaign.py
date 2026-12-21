@@ -27,9 +27,9 @@ derived from plan state, Git state, exit status, and verification results.
 from __future__ import annotations
 
 import argparse
-import os
+import hashlib
 import re
-import shutil
+import shlex
 import subprocess
 import sys
 import time
@@ -39,18 +39,20 @@ from pathlib import Path
 
 from .plan_parser import parse, dump, Plan, Task
 from .selector import select
-from .state import State  # only for type compat in other modules
-from . import gitutil
+from . import audit_log, gitutil, protocol
+from .audit_log import Routing
 from .lock import Lock
 from .runner import (
     Runner,
     load_environment,
     get_available_capabilities,
+    check_runner_available,
     run_verification,
     VerificationResult,
-    _wrap_nix_shell,
 )
 from .preflight import run_preflight
+from .proposals import protected_paths, checkout, collect_patch
+from .recovery import STRATEGIES, Progress, RecoveryError, decomposition, judge_material, repair_limits
 from .parallel import (
     SubagentResult,
     AuditReport,
@@ -58,10 +60,13 @@ from .parallel import (
     assemble_reports,
     assemble_developer_outputs,
     assemble_audit_findings,
+    REPAIR_SCOPE,
     build_repair_context,
     discover_subsystems,
     load_roles,
     invoke_subagent,
+    provider_call,
+    render_input,
     _resolve_model,
     _resolve_provider,
 )
@@ -111,14 +116,9 @@ def config_build_command(config: dict) -> str:
 
 
 def config_verify_command(config: dict) -> str:
-    cmd = config.get("verification", {}).get("command") or []
-    if isinstance(cmd, list):
-        return " ".join(cmd)
-    return str(cmd) if cmd else ""
-
-
-def config_clean_dirs(config: dict) -> list[str]:
-    return list(config.get("verification", {}).get("clean", []))
+    verification = config.get('verification', {})
+    cmd = verification.get('command') or verification.get('campaign_command') or []
+    return shlex.join(cmd) if isinstance(cmd, list) else str(cmd)
 
 
 def config_harness_command(config: dict) -> str:
@@ -126,26 +126,19 @@ def config_harness_command(config: dict) -> str:
     return config.get("harness", {}).get("command", "pi2")
 
 
-def config_max_repairs(config: dict) -> int:
-    return int(config.get("campaign", {}).get("max_repairs", 3))
-
-
 def config_escalation_threshold(config: dict) -> int:
     return int(config.get("campaign", {}).get("escalation_threshold", 3))
 
 
-def _clean_untracked(root: Path) -> None:
-    """Remove untracked files left by study/audit subagents.
-
-    Study and audit subagents run with ``approve=False`` but pi2 may
-    still create files (e.g. bash output redirection).  These untracked
-    files break ``git status --porcelain`` verification and must be
-    cleaned before verification and final audit.
-    """
-    subprocess.run(
-        ["git", "clean", "-fd", "-e", ".factory-state/", "-e", ".factory/ssh/"],
-        cwd=str(root), capture_output=True, timeout=30,
-    )
+def _checkpoint_plan(plan: Plan, message: str, *, expected_revision: str) -> None:
+    """Checkpoint only the ledger on top of the intended source revision."""
+    if gitutil.current_commit(ROOT) != expected_revision:
+        raise AuditError('Source changed before checkpoint; refusing to record stale results')
+    if not gitutil.is_clean(ROOT):
+        raise RuntimeError('Unexpected changes before checkpoint; inspect git status')
+    PLAN_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PLAN_PATH.write_text(dump(plan), encoding='utf-8')
+    gitutil.commit_plan(ROOT, PLAN_PATH, message)
 
 
 # ─── Roles override ───────────────────────────────────────────────────
@@ -154,7 +147,6 @@ def apply_roles_override(roles: dict, override: dict) -> dict:
     """Apply a roles_override from the plan to the roles config.
 
     Supported override keys:
-      ``skip_auditors``: list of auditor names to skip.
       ``skip_studies``: list of study subagent names to skip.
       ``add_auditors``: list of auditor dicts to add.
       ``add_studies``: list of study dicts to add.
@@ -169,15 +161,6 @@ def apply_roles_override(roles: dict, override: dict) -> dict:
 
     if not override:
         return roles
-
-    # Skip auditors
-    skip_a = set(override.get("skip_auditors", []))
-    if skip_a:
-        roles.setdefault("audit", {}).setdefault("auditors", [])
-        roles["audit"]["auditors"] = [
-            a for a in roles["audit"]["auditors"]
-            if a.get("name") not in skip_a
-        ]
 
     # Skip studies
     skip_s = set(override.get("skip_studies", []))
@@ -256,19 +239,14 @@ def task_excerpt(task: Task) -> str:
         f"Acceptance: {task.acceptance}",
         f"Verification: {task.verification}",
         f"Runner: {task.runner or 'none'}",
-        f"Evidence: {task.evidence or 'none'}",
     ])
 
 
 def find_runner_for_capability(runners: list, cap: str) -> Runner | None:
     for r in runners:
-        if cap in r.capabilities:
+        if cap in r.capabilities and check_runner_available(r):
             return r
     return None
-
-
-def _strip_markdown_ticks(cmd: str) -> str:
-    return cmd.replace("`", "").strip() if cmd else ""
 
 
 def _format_verification_output(vresult: VerificationResult) -> str:
@@ -287,45 +265,33 @@ def _format_verification_output(vresult: VerificationResult) -> str:
 
 # ─── Verification ─────────────────────────────────────────────────────
 
-def _clean_verification_dirs(root: Path, config: dict) -> None:
-    for d in config_clean_dirs(config):
-        target = root / d
-        if target.is_dir():
-            shutil.rmtree(target, ignore_errors=True)
-    # Also remove stray build-* directories created by auditors.
-    # Auditors run read-only but may still create build trees via bash
-    # commands (cmake -B build-auditN). These accumulate and waste disk.
-    for d in root.glob("build-*"):
-        if d.is_dir():
-            shutil.rmtree(d, ignore_errors=True)
-    build_cmd = config_build_command(config)
-    if build_cmd:
-        wrapped = _wrap_nix_shell(build_cmd, root)
-        subprocess.run(
-            wrapped, cwd=str(root), shell=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=600, check=False,
-        )
+def _task_command(task: Task) -> str:
+    command = task.verification.strip()
+    if command.startswith('`') and command.endswith('`'):
+        command = command[1:-1].strip()
+    if not command or command.startswith('#'):
+        raise ValueError(f'Task {task.id}: missing verification command')
+    return command
+
+
+def _require_execution(result: VerificationResult) -> None:
+    if result.infrastructure_failure:
+        raise RecoveryError(f'verification unavailable on {result.runner}: '
+                            f'{result.infrastructure_failure}')
 
 
 def run_task_verification(task: Task, runners: list, root: Path,
                           commit: str, build_command: str = "") -> VerificationResult:
-    command = _strip_markdown_ticks(task.verification)
+    command = _task_command(task)
+    runner = Runner('local', 'local', '', '')
     if task.runner:
         runner = find_runner_for_capability(runners, task.runner)
         if runner is None:
-            return VerificationResult(
-                exit_code=127, stdout="",
-                stderr=f"runner-unavailable: {task.runner}",
-                runner=task.runner, command=task.verification,
-            )
-        return run_verification(runner, command, root, commit,
-                                build_command=build_command)
-    local = Runner(
-        name="local", transport="local", ssh_config_alias="",
-        working_directory="", capabilities=[], verify_command="",
-    )
-    return run_verification(local, command, root, commit)
+            raise RecoveryError(f'no reachable verification runner for {task.runner}')
+    print(f'  checking {runner.name}: {command}', file=sys.stderr, flush=True)
+    result = run_verification(runner, command, root, commit, build_command=build_command)
+    _require_execution(result)
+    return result
 
 
 # ─── Parallel phases ─────────────────────────────────────────────────
@@ -347,11 +313,12 @@ def run_planning_phase(roles: dict, config: dict, args, root: Path,
         subsystems = discover_subsystems(root)
         studies.extend(subsystems)
 
-    print(f"  planning: {len(studies)} study subagents", file=sys.stderr)
+    print(f"  planning: {len(studies)} study subagents (status every 30s while waiting)",
+          file=sys.stderr, flush=True)
 
     # Launch study subagents in parallel (read-only, approve=False).
     def study_context(name: str, sa: dict) -> str:
-        ctx = f"Project root: {root}\n"
+        ctx = f"Project root: current working directory. Read {config.get('project', {}).get('spec', 'docs/SPEC.md')}.\n"
         if sa.get("path"):
             ctx += f"Focus on the `{sa['path']}` directory.\n"
         if sa.get("description"):
@@ -365,6 +332,10 @@ def run_planning_phase(roles: dict, config: dict, args, root: Path,
         harness_cmd=harness_cmd,
     )
 
+    failed = [r.name for r in study_results if not r.success or not r.stdout.strip()]
+    if failed:
+        print(f"planning: missing study reports: {', '.join(failed)}", file=sys.stderr)
+        return False
     study_report = assemble_reports(study_results)
 
     # Build planner context with study reports + historical metrics +
@@ -404,22 +375,21 @@ def run_planning_phase(roles: dict, config: dict, args, root: Path,
         "If the metrics show low-precision auditors or high-rejection "
         "developers, you MAY add a `roles_override` field to the plan's "
         "YAML front matter (as a JSON string) to adjust roles for the "
-        "next round. Supported keys: skip_auditors, skip_studies, "
+        "next round. Never skip required auditors. Supported keys: skip_studies, "
         "add_auditors, add_studies, add_developers, auditor_models, "
         "study_models, developer_models, planner_model.\n"
-        "Example: roles_override: {\"skip_auditors\": [\"security\"], "
-        "\"auditor_models\": {\"efficiency\": \"qwen3:8b\"}}\n"
         "Only add `roles_override` when the metrics clearly warrant it. "
         "Do not add it on the first round or when metrics are clean.\n"
     )
 
     planner_prompt = plan_cfg.get("planner_prompt", ".factory/prompts/planner.md")
     planner_model = plan_cfg.get("planner_model") or args.model
+    print('  planning: studies complete; generating the plan', file=sys.stderr, flush=True)
     planner_result = run_parallel(
         [{"name": "planner", "prompt": planner_prompt, "model": planner_model}],
         lambda name, sa: planner_context,
         args.provider, args.model,
-        timeout, cwd=root, approve=True,
+        timeout, cwd=root, approve=True, harness_cmd=harness_cmd,
     )
 
     if not planner_result or not planner_result[0].success:
@@ -430,116 +400,100 @@ def run_planning_phase(roles: dict, config: dict, args, root: Path,
     return True
 
 
-# ─── Worktree management for parallel developer isolation ─────────────
-
-def _create_worktree(root: Path, name: str, base_commit: str) -> str | None:
-    """Create a detached git worktree for a developer.
-
-    Returns the worktree path, or None on failure.
-    Also backs up .git/worktrees/ metadata — pi2's bubblewrap sandbox
-    deletes it when the sandbox exits, so we restore it in _collect_patch.
-    """
-    wt_path = str(root / ".factory-worktrees" / name)
-    backup_path = str(root / ".factory-worktrees" / f"{name}.backup.tar")
-    # Remove stale worktree if it exists
-    subprocess.run(
-        ["git", "worktree", "remove", "--force", wt_path],
-        cwd=str(root), capture_output=True, timeout=30,
-    )
-    result = subprocess.run(
-        ["git", "worktree", "add", "--detach", wt_path, base_commit],
-        cwd=str(root), capture_output=True, timeout=60,
-    )
-    if result.returncode != 0:
-        print(f"  worktree: failed to create {name}: "
-              f"{result.stderr.decode('utf-8', errors='replace').strip()}",
-              file=sys.stderr)
-        return None
-    # Backup worktree metadata (pi2 sandbox deletes it on exit)
-    subprocess.run(
-        ["tar", "cf", backup_path, "-C", str(root / ".git"), "worktrees"],
-        capture_output=True, timeout=30,
-    )
-    return wt_path
-
-
-def _cleanup_worktrees(root: Path, wt_paths: list[str]) -> None:
-    """Remove all worktrees, prune, and clean up backups."""
-    for wt_path in wt_paths:
-        subprocess.run(["chmod", "-R", "u+w", wt_path],
-                       capture_output=True, timeout=30)
-        subprocess.run(["rm", "-rf", wt_path], capture_output=True, timeout=30)
-        subprocess.run(
-            ["git", "worktree", "remove", "--force", wt_path],
-            cwd=str(root), capture_output=True, timeout=30,
-        )
-    subprocess.run(
-        ["git", "worktree", "prune"],
-        cwd=str(root), capture_output=True, timeout=30,
-    )
-    # Remove metadata backups
-    import glob
-    for f in glob.glob(str(root / ".factory-worktrees" / "*.backup.tar")):
-        try:
-            os.unlink(f)
-        except OSError:
-            pass
-
-
-def _collect_patch(wt_path: str, base_commit: str, root: Path,
-                       wt_name: str) -> str:
-    """Collect git diff from a worktree as a patch string.
-
-    Restores worktree metadata (deleted by pi2 sandbox) before collecting.
-    Stages all changes (including new files) with git add -A, then
-    uses git diff --cached to capture both modifications and new files.
-    """
-    # Restore worktree metadata
-    backup_path = str(root / ".factory-worktrees" / f"{wt_name}.backup.tar")
-    wt_dir = root / ".git" / "worktrees"
-    wt_dir.mkdir(parents=True, exist_ok=True)
-    if os.path.exists(backup_path):
-        subprocess.run(
-            ["tar", "xf", backup_path, "-C", str(root / ".git")],
-            capture_output=True, timeout=30,
-        )
-    # Stage all changes (including new untracked files)
-    subprocess.run(
-        ["git", "add", "-A"],
-        cwd=wt_path, capture_output=True, timeout=30,
-    )
-    # Collect diff of staged changes vs base commit
-    result = subprocess.run(
-        ["git", "diff", "--cached", base_commit],
-        cwd=wt_path, capture_output=True, timeout=60,
-    )
-    return result.stdout.decode("utf-8", errors="replace")
+class AuditError(RuntimeError):
+    """A required independent review did not complete reliably."""
 
 
 class JudgeError(RuntimeError):
-    """The judge did not return a usable decision; verification has not run."""
+    """No usable ranking was returned; no candidate has failed verification."""
 
 
-def _parse_judge_order(answer: str, available: set[str]) -> list[str]:
-    """Accept explicit decision lines, never infer a winner from commentary."""
-    fields = {}
-    for line in answer.splitlines():
-        plain = line.strip().replace('**', '').replace('`', '').casefold()
-        match = re.fullmatch(r'(?:[-*]\s+)?(selected|fallback)\s*:\s*(.*)', plain)
-        if not match:
-            continue
-        field, value = match.groups()
-        if field in fields:
-            raise ValueError(f'duplicate {field.upper()} line')
-        fields[field] = value
-    if 'selected' not in fields:
-        raise ValueError('missing SELECTED line')
-    choices = [fields['selected']]
-    if 'fallback' in fields:
-        choices.extend(item.strip() for item in fields['fallback'].split(','))
-    if any(choice not in available for choice in choices):
-        raise ValueError('invalid or unavailable approach')
-    return list(dict.fromkeys(choices))
+def _recovery_advice(progress, roles, config, args, task, root, objectives, count):
+    """At most one advisory decomposition per task round; no ledger access."""
+    policy = roles.get('recovery', {})
+    prompt = policy.get('planner_prompt')
+    if not progress.escalated or progress.planner_used or not prompt:
+        return ''
+    progress.planner_used = True
+    provider = _resolve_provider(policy, args.provider)
+    model = _resolve_model(policy, args.model)
+    context = (f'{task_excerpt(task)}\n\n{objectives}\n\n'
+               f'Group objectives 1 through {count}, covering every number exactly once.')
+    try:
+        _, code, answer, _ = provider_call(
+            'recovery planner', int(policy.get('planner_timeout', 300)),
+            lambda seconds: invoke_subagent(
+                prompt, context + '\n' + protocol.JSON_ONLY, provider, model, seconds,
+                cwd=root, approve=False, harness_cmd=config_harness_command(config),
+                no_tools=True, progress_label='recovery planner',
+                contract={'kind': 'groups', 'count': count, 'strategies': list(STRATEGIES)},
+            ),
+        )
+        if code:
+            raise RecoveryError(f'recovery planner failed (exit {code})')
+        return decomposition(answer, count)
+    except (protocol.ProtocolError, RecoveryError) as exc:
+        # Advisory only: no missing response can remove an objective or change the ledger.
+        print(f'  recovery: {exc}; using all objectives in order', file=sys.stderr)
+        return ''
+
+
+def _rank_patches(patch_map, objectives, label, impl_cfg, args, root, harness_cmd):
+    """A single submission-only integration judge, with a shared wall-clock budget."""
+    provider = impl_cfg.get('integration_provider') or args.provider
+    model = impl_cfg.get('integration_model') or args.model
+    deadline = time.monotonic() + int(impl_cfg.get('integration_timeout', ROLE_TIMEOUT))
+    limit = int(impl_cfg.get('judge_context_chars', 96000))
+    max_parts = int(impl_cfg.get('judge_max_parts', 12))
+    prompt = impl_cfg.get('integration_prompt', '.factory/prompts/integration-developer.md')
+    part_prompt = impl_cfg.get('integration_review_prompt', '.factory/prompts/integration-review.md')
+    try:
+        overhead = max(len(render_input(path, protocol.JSON_ONLY + '\n', root))
+                       for path in (prompt, part_prompt))
+    except (OSError, UnicodeError) as exc:
+        raise JudgeError(f'{label}: cannot load integration judge prompts') from exc
+    # Reserve room for the retry diagnostic and candidate list, in addition to
+    # the actual role prompts and CLI framing. Check the final stdin again at launch.
+    material_budget = limit - overhead - len(objectives) - 768
+
+    def ask(prompt, context, stage, contract):
+        context = protocol.JSON_ONLY + '\n' + context
+        remaining = int(deadline - time.monotonic())
+        if remaining < 1 or len(context) > limit:
+            raise JudgeError(f'{label}: integration judge budget exhausted before {stage}')
+        _, code, answer, _ = provider_call(
+            stage, remaining, lambda seconds: invoke_subagent(
+                prompt, context, provider, model, seconds, cwd=root, approve=False,
+                harness_cmd=harness_cmd, no_tools=True, progress_label=f'{label}: {stage}',
+                input_limit=limit, contract=contract,
+            ),
+        )
+        if code:
+            raise JudgeError(f'{label}: {stage} {provider}/{model} failed (exit {code})')
+        return answer
+
+    def inspect(part, piece, note_limit):
+        context = (f'{objectives}\n\n### {part} (assessment limit: {note_limit} characters; '
+                   f'aim for {note_limit // 2})\n```diff\n{piece}\n```')
+        stage = f'integration judge: {part}'
+        contract = {'kind': 'assessment', 'limit': note_limit}
+        return protocol.assessment(ask(part_prompt, context, stage, contract), note_limit)
+
+    try:
+        patches = {f'approach-{letter}': patch.decode('utf-8')
+                   for letter, (_, patch) in patch_map.items()}
+    except UnicodeDecodeError as exc:
+        raise JudgeError('Cannot present a non-UTF-8 patch losslessly to the judge') from exc
+    try:
+        material = judge_material(patches, material_budget, max_parts, inspect)
+        context = (f'{objectives}\n\n## Developer Patches\n{material}\n\n'
+                   f'Available candidates: {", ".join(patches)}. '
+                   'List every exact ID once in the ranking array, best first.')
+        contract = {'kind': 'ranking', 'available': list(patches)}
+        order = protocol.ranking(ask(prompt, context, 'integration judge', contract), patches)
+        return [name.removeprefix('approach-') for name in order]
+    except protocol.ProtocolError as exc:
+        raise JudgeError(f'{label}: {exc}') from exc
 
 
 def run_implementation_phase(
@@ -548,6 +502,7 @@ def run_implementation_phase(
     runners: list = None,
     repair_context: str = "",
     verification_output: str = "",
+    expected_base: str | None = None,
 ) -> tuple[str, list[SubagentResult]]:
     """Run the implementation phase for a single task.
 
@@ -570,8 +525,12 @@ def run_implementation_phase(
 
     excerpt = task_excerpt(task)
 
-    # Build the full context for the developer.
-    extra_context = ""
+    protected = protected_paths(config)
+    extra_context = (
+        '\nRead the configured specification and follow AGENTS.md. '
+        'Cover required behavior with assertions and run applicable checks. '
+        'Do not modify protected inputs: ' + ', '.join(protected) + '.'
+    )
     if repair_context:
         extra_context += "\n\n" + repair_context
     if verification_output:
@@ -585,238 +544,133 @@ def run_implementation_phase(
 
     all_dev_results: list[SubagentResult] = []
 
-    # Single developer: run directly with --approve.
-    if len(developers) == 1:
-        label = "repair" if repair_context else "implementation"
-        print(f"  {label}: 1 developer (serial)", file=sys.stderr)
-        dev = developers[0]
-        dev_model = _resolve_model(dev, args.model)
-        dev_provider = _resolve_provider(dev, args.provider)
-        name, exit_code, stdout, stderr = invoke_subagent(
-            dev["prompt"], excerpt + extra_context,
-            dev_provider, dev_model,
-            timeout, cwd=root, approve=True,
-            harness_cmd=harness_cmd,
-            progress_label=f"{label}: {dev.get('name', 'developer')}",
-        )
-        all_dev_results.append(SubagentResult(
-            name=name, success=exit_code == 0,
-            stdout=stdout, stderr=stderr, exit_code=exit_code,
-        ))
-        if exit_code != 0:
-            print(f"  {label}: developer failed (exit {exit_code})",
-                  file=sys.stderr)
-            return "", all_dev_results
-        msg = (f"factory: task {task.id} "
-               f"{'repair' if repair_context else 'implementation'}")
-        return gitutil.commit_all(root, msg), all_dev_results
-
-    # Multiple developers: use git worktrees for parallel isolation.
-    # Each developer gets their own worktree where they can edit, build,
-    # and test independently. Patches are collected and the integration
-    # developer (judge) evaluates and applies the best one.
     label = "repair" if repair_context else "implementation"
-    print(f"  {label}: {len(developers)} developers (parallel, worktree-isolated)",
-          file=sys.stderr)
-
     base_commit = gitutil.current_commit(root)
+    if expected_base is not None and base_commit != expected_base:
+        raise AuditError('Source changed before implementation; refusing stale feedback')
+    patches: dict[str, bytes] = {}
+    print(f"  {label}: {len(developers)} developers (isolated clones)", file=sys.stderr)
 
-    # Create a worktree for each developer.
-    worktrees: list[tuple[dict, str]] = []
-    wt_paths: list[str] = []
-    for dev in developers:
-        dev_name = dev.get("name", "unnamed")
-        wt_path = _create_worktree(root, dev_name, base_commit)
-        if wt_path:
-            worktrees.append((dev, wt_path))
-            wt_paths.append(wt_path)
-
-    if not worktrees:
-        print(f"  {label}: no worktrees created, falling back", file=sys.stderr)
-        return "", all_dev_results
-
-    # Run each developer in their own worktree with --approve.
-    def dev_task(dev: dict, wt_path: str) -> SubagentResult:
+    def dev_task(dev: dict) -> tuple[SubagentResult, bytes]:
         dev_name = dev.get("name", "unnamed")
         dev_model = _resolve_model(dev, args.model)
         dev_provider = _resolve_provider(dev, args.provider)
         dev_timeout = int(dev.get("timeout", timeout))
         ctx = excerpt + extra_context
         ctx += (
-            "\n\nYou are working in an isolated git worktree. "
+            "\n\nYou are working in an isolated local clone. "
             "Implement the task, build, and test your changes. "
             "Do NOT commit \u2014 your changes will be collected as a patch "
             "and evaluated by the integration developer.\n"
         )
-        _name, exit_code, stdout, stderr = invoke_subagent(
-            dev["prompt"], ctx,
-            dev_provider, dev_model,
-            dev_timeout, cwd=wt_path, approve=True,
-            harness_cmd=harness_cmd, progress_label=f'{label}: {dev_name}',
-        )
+        patch = b''
+
+        def propose(seconds):
+            nonlocal patch
+            with checkout(root, base_commit) as sandbox:
+                result = invoke_subagent(
+                    dev['prompt'], ctx, dev_provider, dev_model, seconds,
+                    cwd=sandbox, approve=True, harness_cmd=harness_cmd,
+                    progress_label=f'{label}: {dev_name} ({sandbox.name})',
+                )
+                if result[1] == 0:
+                    patch = collect_patch(sandbox, base_commit, protected)
+                return result
+
+        _, exit_code, stdout, stderr = provider_call(dev_name, dev_timeout, propose)
         return SubagentResult(
             name=dev_name, success=exit_code == 0,
             stdout=stdout, stderr=stderr, exit_code=exit_code,
-        )
+        ), patch
 
-    with ThreadPoolExecutor(max_workers=min(8, len(worktrees))) as pool:
-        future_map = {}
-        for dev, wt_path in worktrees:
-            fut = pool.submit(dev_task, dev, wt_path)
-            future_map[fut] = dev.get("name", "unnamed")
+    with ThreadPoolExecutor(max_workers=min(8, len(developers))) as pool:
+        future_map = {pool.submit(dev_task, dev): dev['name'] for dev in developers}
 
         for fut in as_completed(future_map):
             name = future_map[fut]
             try:
-                result = fut.result()
+                result, patch = fut.result()
+                if patch:
+                    patches[name] = patch
                 all_dev_results.append(result)
                 if not result.success:
                     print(f"  {label}: {name} failed (exit {result.exit_code})",
                           file=sys.stderr)
-                    if result.stderr:
-                        print(f"  {label}: {name} stderr: {result.stderr[:500]}",
-                              file=sys.stderr)
-                    if result.stdout:
-                        print(f"  {label}: {name} stdout: {result.stdout[:300]}",
-                              file=sys.stderr)
             except Exception as exc:
+                print(f'  {label}: {name} failed: {exc}', file=sys.stderr)
                 all_dev_results.append(SubagentResult(
                     name=name, success=False, stdout="",
                     stderr=str(exc), exit_code=-1,
                 ))
 
-    # Collect patches from each worktree.
-    # Restore worktree metadata (pi2 sandbox deletes it on exit).
-    patches_dir = root / ".factory" / "patches"
-    patches_dir.mkdir(parents=True, exist_ok=True)
-    for f in patches_dir.glob("*.patch"):
-        f.unlink()
+    if not patches:
+        if all_dev_results and all(not r.success and r.exit_code != -1 for r in all_dev_results):
+            raise RecoveryError(f'{label}: all developer processes failed; no proposal to verify')
+        if repair_context:
+            # Do not resample a blocking review until a developer changes the code.
+            print('  repair: no changes; not re-auditing unchanged code', file=sys.stderr)
+            return '', all_dev_results
+        # Verification-only tasks and interrupted checkpoints may need no
+        # code change. Never skip the committed verification or audit.
+        if all_dev_results and all(r.success for r in all_dev_results):
+            print(f'  {label}: no changes; checking the existing revision', file=sys.stderr)
+            return base_commit, all_dev_results
+        return '', all_dev_results
 
-    patch_files: list[str] = []
-    for dev, wt_path in worktrees:
-        dev_name = dev.get("name", "unnamed")
-        patch = _collect_patch(wt_path, base_commit, root, dev_name)
-        if patch.strip():
-            patch_file = patches_dir / f"{dev_name}.patch"
-            patch_file.write_text(patch, encoding="utf-8")
-            patch_files.append(str(patch_file))
-            print(f"  {label}: {dev_name} produced "
-                  f"{len(patch)} bytes of changes", file=sys.stderr)
-        else:
-            print(f"  {label}: {dev_name} produced no changes",
-                  file=sys.stderr)
+    patch_map = {chr(ord('a') + i): (dev, patches[dev['name']])
+                 for i, dev in enumerate(developers) if dev['name'] in patches}
+    objectives = f'## Task\n\n{excerpt}'
+    if repair_context:
+        objectives += f'\n\n## Current repair objectives at {base_commit}\n{repair_context}'
+    if verification_output:
+        objectives += f'\n\n## Current verification failure (data)\n{verification_output[:6000]}'
+    approach_order = _rank_patches(patch_map, objectives, label, impl_cfg, args, root, harness_cmd)
 
-    # Clean up all worktrees.
-    _cleanup_worktrees(root, wt_paths)
+    print(f'  {label}: judge selected approach-{approach_order[0]}', file=sys.stderr)
 
-    if not patch_files:
-        print(f"  {label}: no developers produced changes", file=sys.stderr)
-        return "", all_dev_results
-
-    # Judge evaluates patches (read-only) and selects the best one.
-    # The harness then applies the patch, verifies, and commits.
-    integration_prompt = impl_cfg.get(
-        "integration_prompt", ".factory/prompts/integration-developer.md")
-    int_model = impl_cfg.get("integration_model") or args.model
-    int_provider = impl_cfg.get("integration_provider") or args.provider
-    int_timeout = int(impl_cfg.get("integration_timeout", timeout))
-
-    # Match only submitted patches. Never use judge output as a file path.
-    patch_map = {Path(pf).stem.casefold(): pf for pf in patch_files}
-    if len(patch_map) != len(patch_files):
-        raise JudgeError(f'{label}: ambiguous patch identifiers')
-    approach_models = {dev['name'].casefold(): _resolve_model(dev, args.model)
-                       for dev in developers}
-    patch_contents = ''
-    for name, path in patch_map.items():
-        try:
-            content = Path(path).read_text(encoding='utf-8')
-        except OSError as exc:
-            raise JudgeError(f'{label}: cannot read patch for {name}') from exc
-        if len(content) > 20000:
-            content = content[:20000] + '\n... (truncated)\n'
-        patch_contents += f'\n### {name} ({approach_models[name]})\n```diff\n{content}\n```\n'
-
-    # A format error gets one retry by the same judge, not another developer round.
-    judge_context = (
-        f'## Task\n\n{excerpt}\n\n## Developer Patches\n{patch_contents}\n\n'
-        f'Available candidates: {", ".join(patch_map)}. Use only these exact identifiers.\n'
-        'Return a SELECTED: line first, then a FALLBACK: line ranking the remaining '
-        'candidates, if any. No explanation or Markdown.\n'
-    )
-    for judge_attempt in range(2):
-        _, judge_exit, answer, _ = invoke_subagent(
-            integration_prompt, judge_context, int_provider, int_model, int_timeout,
-            cwd=root, approve=False, harness_cmd=harness_cmd, no_tools=True,
-            progress_label=f'{label}: integration judge',
-        )
-        if judge_exit != 0:
-            raise JudgeError(f'{label}: judge {int_provider}/{int_model} failed (exit {judge_exit})')
-        try:
-            approach_order = _parse_judge_order(answer, set(patch_map))
-            break
-        except ValueError as exc:
-            if judge_attempt:
-                raise JudgeError(f'{label}: invalid judge decision after retry: {exc}') from exc
-            print(f'  {label}: {exc}; retrying judge only', file=sys.stderr)
-            judge_context += f'Previous response rejected: {exc}. Return only the decision lines.\n'
-
-    # Try patches in order: apply, verify, commit
-    for approach in approach_order:
-        patch_file = patch_map[approach]
-        model_name = approach_models[approach]
-        print(f"  {label}: applying {approach} ({model_name})",
-              file=sys.stderr)
-
-        # Apply the patch
-        apply_result = subprocess.run(
-            ["git", "apply", patch_file],
-            cwd=str(root), capture_output=True, timeout=30,
-        )
-        if apply_result.returncode != 0:
-            print(f"  {label}: git apply failed for {approach}",
-                  file=sys.stderr)
-            continue
-
-        # Clean and verify
-        _clean_untracked(root)
-        _clean_verification_dirs(root, config)
-        vresult = run_task_verification(
-            task, runners or [], root,
-            gitutil.current_commit(root),
-            config_build_command(config),
-        )
-
+    # Reject failed candidates by discarding their isolated clone, never
+    # by resetting the operator's checkout.
+    for approach_letter in approach_order:
+        dev, patch = patch_map[approach_letter]
+        model_name = _resolve_model(dev, args.model)
+        msg = f"factory: task {task.id} {label} ({dev['name']}, {model_name})"
+        with checkout(root, base_commit) as candidate:
+            gitutil.run_git(candidate, 'apply', '--index', data=patch, binary=True, check=True)
+            # Clean-source checks cannot run against an index
+            # attributed to its parent. This private commit is provisional only.
+            proposed = gitutil.commit_candidate(root, candidate, msg)
+            vresult = run_task_verification(task, runners or [], candidate, proposed,
+                                            config_build_command(config))
         if vresult.exit_code != 0:
-            print(f"  {label}: verification failed for {approach} "
-                  f"(exit {vresult.exit_code})",
-                  file=sys.stderr)
-            subprocess.run(["git", "checkout", "--", "."], cwd=str(root),
-                          capture_output=True, timeout=30)
-            subprocess.run(["git", "clean", "-fd"], cwd=str(root),
-                          capture_output=True, timeout=30)
+            print(f"  {label}: verification failed for {dev['name']}: "
+                  f"{_format_verification_output(vresult)}", file=sys.stderr)
             continue
-
-        # Verification passed
-        print(f"  {label}: {approach} verified on {vresult.runner}",
-              file=sys.stderr)
-        for f in patches_dir.glob("*.patch"):
-            f.unlink()
-        msg = (f"factory: task {task.id} "
-               f"{'repair' if repair_context else 'implementation'} "
-               f"({approach}, {model_name})")
-        return gitutil.commit_all(root, msg), all_dev_results
+        if gitutil.current_commit(root) != base_commit or not gitutil.is_clean(root):
+            raise RuntimeError('Checkout changed during implementation; not applying patch')
+        gitutil.run_git(root, 'apply', '--index', data=patch, binary=True, check=True)
+        return gitutil.commit_staged(root, msg), all_dev_results
 
     # All approaches failed verification
     print(f"  {label}: all approaches failed verification",
           file=sys.stderr)
-    for f in patches_dir.glob("*.patch"):
-        f.unlink()
     return "", all_dev_results
 
 
+def _audit_timeout_fallback(audit_cfg: dict) -> dict | None:
+    """Only the operator's audit policy can change routing, never the role itself."""
+    if 'timeout_fallback' not in audit_cfg:
+        return None
+    route = audit_cfg['timeout_fallback']
+    if (not isinstance(route, dict) or set(route) != {'provider', 'model', 'timeout'}
+            or not all(isinstance(route[k], str) and route[k] and route[k].isprintable() and ' ' not in route[k]
+                       for k in ('provider', 'model'))
+            or type(route['timeout']) is not int or route['timeout'] < 1):
+        raise AuditError('audit.timeout_fallback requires only provider, model and positive integer timeout')
+    return route
+
+
 def run_audit_phase(roles: dict, config: dict, args,
-                     task: Task, root: Path) -> AuditReport:
+                     task: Task, root: Path, revision: str) -> AuditReport:
     """Run the audit phase: parallel specialist auditors.
 
     Returns an ``AuditReport`` with structured findings, conflict
@@ -824,11 +678,13 @@ def run_audit_phase(roles: dict, config: dict, args,
     """
     audit_cfg = roles.get("audit", {})
     timeout = audit_cfg.get("timeout", 600)
+    fallback = _audit_timeout_fallback(audit_cfg)
     harness_cmd = config_harness_command(config)
     auditors = list(audit_cfg.get("auditors", []))
 
-    if not auditors:
-        auditors = [{"name": "auditor", "prompt": ".factory/prompts/auditor.md"}]
+    names = [a.get('name') for a in auditors]
+    if not names or not all(names) or len(set(names)) != len(names):
+        raise AuditError('Expected a nonempty list of distinct specialist auditors')
 
     print(f"  audit: {len(auditors)} specialist auditors (parallel)",
           file=sys.stderr)
@@ -841,24 +697,79 @@ def run_audit_phase(roles: dict, config: dict, args,
         if sa.get("description"):
             ctx += f"## Your Focus\n\n{sa['description']}\n"
         ctx += (
-            "\nAudit the current codebase state. Report findings as "
-            "markdown. Use **BLOCKER** for issues that must be fixed "
-            "before this task can be considered complete. Use **WARN** "
-            "for improvements that should be made but are not blocking. "
-            "Use **INFO** for observations.\n"
-            "\nIf you find no issues, say \"No findings.\" and exit 0.\n"
-            "\nFor each finding, reference the specific file path(s) "
-            "involved so the developer knows where to fix.\n"
+            f'\nIndependently review revision {revision}. Do not edit tracked files, write a report '
+            'to disk, read prior reviews or rely on another agent’s claims. Follow the frozen '
+            'specification and this task. Tie each blocker to concrete impact on the task, a required '
+            'constraint or a regression. Distinguish required fixes from optional improvements. '
+            'Do not include secrets, transcript or proposed patches.\n'
+            f'{protocol.AUDIT_CONTRACT}\n'
         )
         return ctx
 
-    audit_results = run_parallel(
-        auditors, audit_context, args.provider, args.model,
-        timeout, cwd=root, approve=False,
-        harness_cmd=harness_cmd,
-    )
+    # Only a replay-safe pre-submission failure with an unused recovery slot
+    # can commission another review, never a malformed or incomplete verdict.
+    results = {}
+    pending = auditors
+    for attempt in range(2):
+        batch = run_parallel(
+            pending, audit_context, args.provider, args.model, timeout, cwd=root,
+            approve=False, harness_cmd=harness_cmd, audit_revision=revision, audit_fallback=bool(attempt),
+        )
+        if sorted(r.name for r in batch) != sorted(a['name'] for a in pending):
+            raise AuditError('Incomplete audit: missing, duplicate or unexpected specialist')
+        results.update((r.name, r) for r in batch)
+        report = assemble_audit_findings([results[name] for name in names], structured=True)
+        errors = report.incomplete
+        if not errors:
+            break
+        # Decide the whole batch before logging. A terminal peer makes another
+        # paid review pointless. No prior decisions cross the invocation boundary.
+        failed = [a for a in pending if a['name'] in errors]
+        routing = {}
+        for specialist in failed:
+            name = specialist['name']
+            result = results[name]
+            if attempt or result.transport_retried:
+                routing[name] = Routing.EXHAUSTED
+            elif not result.failover_reason:
+                routing[name] = Routing.TERMINAL
+            elif not fallback:
+                routing[name] = Routing.UNCONFIGURED
+            elif _resolve_provider(specialist, args.provider) == fallback['provider']:
+                routing[name] = Routing.SAME
+            else:
+                routing[name] = Routing.SWITCH
+        if any(action != Routing.SWITCH for action in routing.values()):
+            routing = {n: Routing.PEER if a == Routing.SWITCH else a for n, a in routing.items()}
+        elif gitutil.current_commit(root) != revision or not gitutil.is_clean(root):
+            routing = dict.fromkeys(routing, Routing.DRIFT)
+        for specialist in failed:
+            name = specialist['name']
+            audit_log.record_failure(root, revision, task.id, results[name],
+                                     _resolve_provider(specialist, args.provider),
+                                     _resolve_model(specialist, args.model), bool(attempt), routing[name])
+        # stdout is deliberately cleared for failed processes; its length is
+        # not evidence about how much of the review took place.
+        detail = '; '.join(f'{name}: {reason} [{routing[name].value}]' for name, reason in errors.items())
+        if Routing.DRIFT in routing.values():
+            raise AuditError('Source changed during audit')
+        if Routing.SWITCH not in routing.values():
+            raise AuditError(f'incomplete audit of {revision[:12]}: {detail}')
+        pending = [{**a, **fallback} for a in failed]
+        print(f'  audit: {detail}', file=sys.stderr)
+        for specialist in pending:
+            name = specialist['name']
+            print(f"  audit: {name}: {results[name].failover_reason} failover on "
+                  f"{fallback['provider']}/{fallback['model']}", file=sys.stderr, flush=True)
 
-    return assemble_audit_findings(audit_results)
+    if gitutil.current_commit(root) != revision or not gitutil.is_clean(root):
+        raise AuditError('Source changed during audit')
+    # Terminal only: no repair history, raw provider output or control characters.
+    for finding in report.blockers:
+        summary = ' '.join(finding.text.splitlines()[1:])
+        print(f'  audit {revision[:12]}: {finding.auditor} BLOCKER {ascii(summary)}',
+              file=sys.stderr, flush=True)
+    return report
 
 
 # ─── Terminal success ────────────────────────────────────────────────
@@ -868,24 +779,70 @@ def _finalize_success(plan: Plan, config: dict, env: dict, args,
     """work_exhausted: run overall verification + audit, then decide."""
     commit = gitutil.current_commit(ROOT)
     vcmd = config_verify_command(config)
-    _clean_untracked(ROOT)
-    _clean_verification_dirs(ROOT, config)
-    local = Runner(
-        name="local", transport="local", ssh_config_alias="",
-        working_directory="", capabilities=[], verify_command="",
-    )
-    vresult = run_verification(local, vcmd, ROOT, commit)
-    if vresult.exit_code != 0:
-        return "failed"
+    if (not vcmd.strip() or not gitutil.is_clean(ROOT) or not plan.tasks
+            or plan.status != 'complete' or any(t.status != 'completed' for t in plan.tasks)):
+        return 'blocked'
+    with checkout(ROOT, commit) as tested:
+        result = run_verification(Runner('local', 'local', '', ''), vcmd, tested, commit,
+                                  build_command=config_build_command(config))
+        _require_execution(result)
+        if result.exit_code:
+            print(_format_verification_output(result), file=sys.stderr)
+            return 'failed'
+    final = Task(id=0, title='Final audit', status='completed', verification=vcmd,
+                 acceptance='Review the entire implementation against the frozen specification and all tasks.')
+    report = run_audit_phase(roles, config, args, final, ROOT, commit)
+    FINDINGS_PATH.write_text(f'# Final Audit Findings ({commit})\n\n{report.raw_report}\n',
+                             encoding='utf-8')
+    return 'findings' if report.has_blockers else 'success'
 
-    dummy_task = Task(id=0, title="Final audit", status="completed",
-                      acceptance="All tasks complete", verification=vcmd)
-    report = run_audit_phase(roles, config, args, dummy_task, ROOT)
-    FINDINGS_PATH.write_text(
-        f"# Final Audit Findings\n\n{report.raw_report}\n",
-        encoding="utf-8",
-    )
-    return "findings" if report.has_blockers else "success"
+
+def validate_plan(plan: Plan, spec_path: str, spec: bytes) -> None:
+    if (plan.spec_path != spec_path or plan.spec_sha256 != hashlib.sha256(spec).hexdigest()
+            or not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', plan.spec_commit)):
+        raise ValueError('Plan is not bound to the current specification; review and replan')
+    if not isinstance(plan.roles_override, dict) or 'skip_auditors' in plan.roles_override:
+        raise ValueError('Invalid role overrides: required auditors cannot be skipped')
+    for task in plan.tasks:
+        _task_command(task)
+
+
+def _load_bound_plan(config: dict) -> Plan:
+    plan = parse(PLAN_PATH)
+    spec_path = config['project']['spec']
+    spec = (ROOT / spec_path).read_bytes()
+    validate_plan(plan, spec_path, spec)
+    frozen = gitutil.run_git(ROOT, 'show', f'{plan.spec_commit}:{spec_path}', binary=True)
+    if frozen.returncode or frozen.stdout != spec:
+        raise ValueError('Specification differs from the frozen revision')
+    return plan
+
+
+def cmd_check(config: dict, env: dict) -> int:
+    """Check readiness without creating a plan, launching models or changing Git."""
+    result = run_preflight(ROOT, config, env['runners'])
+    try:
+        _audit_timeout_fallback(load_roles(ROOT).get('audit', {}))
+        base, ceiling = repair_limits(config)
+        print(f'Repairs per task: {base} base, {ceiling} hard cap')
+        spec = (ROOT / config['project']['spec']).read_bytes()
+        print(f'Specification SHA-256: {hashlib.sha256(spec).hexdigest()}')
+        if PLAN_PATH.exists():
+            plan = _load_bound_plan(config)
+            # Preflight already checked every declared runner. Never connect
+            # during a failed local preflight just to print a preview.
+            caps = {cap for r in env['runners'] for cap in r.capabilities} if result.passed else set()
+            choice = select(plan.tasks, caps)
+            print(f'Plan: {len(plan.tasks)} tasks; {choice.status}: {choice.task_id or choice.reason}')
+            if choice.status == 'blocked':
+                result.failures.append(choice.reason)
+        else:
+            print('No plan yet; plan before running implementation.')
+    except (OSError, ValueError, AuditError) as exc:
+        result.failures.append(str(exc))
+    for failure in result.failures:
+        print(f'preflight failure: {failure}', file=sys.stderr)
+    return 2 if result.failures else 0
 
 
 # ─── Plan command ────────────────────────────────────────────────────
@@ -902,53 +859,48 @@ def cmd_plan(args, config: dict, env: dict) -> int:
     issue_tracker = IssueTracker(
         ISSUES_PATH, escalation_threshold=args.escalation_threshold)
 
-    # Preflight.
-    preflight = run_preflight(ROOT, config, env["runners"])
-    if not preflight.passed:
-        for failure in preflight.failures:
-            print(f"preflight failure: {failure}", file=sys.stderr)
-        return 2
-
-    # Clean up any stale worktrees from a previous interrupted campaign.
-    subprocess.run(
-        ["git", "worktree", "prune"],
-        cwd=str(ROOT), capture_output=True, timeout=30,
-    )
-    wt_base = ROOT / ".factory-worktrees"
-    if wt_base.exists():
-        subprocess.run(["chmod", "-R", "u+w", str(wt_base)],
-                       capture_output=True, timeout=30)
-        subprocess.run(["rm", "-rf", str(wt_base)], capture_output=True, timeout=30)
-    wt_base.mkdir(parents=True, exist_ok=True)
-
-    # Kill any stale pi/pi2 processes from previous campaigns.
-    # These consume API quota and cause rate limiting for new runs.
-    # Must kill both pi2 wrappers AND bwrap child processes (pi binary).
-    try:
-        subprocess.run(["pkill", "-9", "-f", "pi2"], capture_output=True, timeout=10)
-        subprocess.run(["pkill", "-9", "-f", "pi --provider"], capture_output=True, timeout=10)
-        subprocess.run(["pkill", "-9", "-f", "bwrap.*approach"], capture_output=True, timeout=10)
-    except Exception:
-        pass  # best-effort cleanup
-
     with Lock(ROOT):
-        branch = args.branch or config.get("project", {}).get(
-            "development_branch", "develop")
-        gitutil.switch_branch(ROOT, branch)
-
-        print("\n=== Planning ===", file=sys.stderr)
-        ok = run_planning_phase(
-            base_roles, config, args, ROOT, metrics_log,
-            issue_tracker)
-        if not ok:
-            print("planning: failed", file=sys.stderr)
-            return 1
-
-        # Verify the plan parses.
+        preflight = run_preflight(ROOT, config, env['runners'])
+        if not preflight.passed:
+            for failure in preflight.failures:
+                print(f'preflight failure: {failure}', file=sys.stderr)
+            return 2
+        revision = gitutil.current_commit(ROOT)
+        spec_path = config['project']['spec']
+        spec = (ROOT / spec_path).read_bytes()
+        print('\n=== Planning ===', file=sys.stderr)
         try:
-            plan = parse(PLAN_PATH)
-        except ValueError as exc:
-            print(f"planning: plan parse failed: {exc}", file=sys.stderr)
+            # Only a valid new ledger crosses back from the isolated planner.
+            with checkout(ROOT, revision) as sandbox:
+                output = sandbox / PLAN_PATH.relative_to(ROOT)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                previous = output.read_bytes() if output.exists() else None
+                if not run_planning_phase(base_roles, config, args, sandbox, metrics_log, issue_tracker):
+                    return 1
+                if (output.is_symlink() or output.parent.resolve() != output.parent.absolute()
+                        or not output.is_file() or output.read_bytes() == previous):
+                    raise ValueError('Planner did not produce a new regular plan file')
+                print('  planning: validating generated plan', file=sys.stderr, flush=True)
+                plan = parse(output)
+                completed = [t for t in plan.tasks if t.status == 'completed']
+                if completed:
+                    # Never inherit approval from an example or unbound ledger,
+                    # or for rewritten tasks, dependencies or verification.
+                    if previous is None:
+                        raise ValueError('Initial plan cannot contain pre-completed tasks')
+                    old = _load_bound_plan(config)
+                    if any(t not in old.tasks for t in completed):
+                        raise ValueError('Planner cannot introduce or change completed tasks')
+            if gitutil.current_commit(ROOT) != revision or (ROOT / spec_path).read_bytes() != spec:
+                raise ValueError('Source revision or specification changed while planning')
+            plan.spec_path = spec_path
+            plan.base_commit = plan.spec_commit = revision
+            plan.spec_sha256 = hashlib.sha256(spec).hexdigest()
+            validate_plan(plan, spec_path, spec)
+            _checkpoint_plan(plan, 'factory: freeze plan and specification digest',
+                             expected_revision=revision)
+        except (ValueError, OSError, AuditError) as exc:
+            print(f"planning: plan validation failed: {exc}", file=sys.stderr)
             return 1
 
         pending = [t for t in plan.tasks if t.status == "pending"]
@@ -960,6 +912,17 @@ def cmd_plan(args, config: dict, env: dict) -> int:
 
 
 # ─── Run command (stateless implementation loop) ─────────────────────
+
+def _repair_tree(commit: str) -> str:
+    """Commit metadata alone must not earn more repairs for an old source tree."""
+    try:
+        result = gitutil.run_git(ROOT, 'rev-parse', '--verify', f'{commit}^{{tree}}')
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RecoveryError('Cannot identify audited source tree') from exc
+    if result.returncode or not result.stdout.strip():
+        raise RecoveryError('Cannot identify audited source tree')
+    return result.stdout.strip()
+
 
 def cmd_run(args, config: dict, env: dict) -> int:
     """Run the implementation loop.
@@ -973,50 +936,23 @@ def cmd_run(args, config: dict, env: dict) -> int:
     metrics_log = MetricsLog(METRICS_PATH)
     issue_tracker = IssueTracker(
         ISSUES_PATH, escalation_threshold=args.escalation_threshold)
-    max_repairs = args.max_repairs
-
-    # Auto-clean: ensure the repo is in a usable state before preflight.
-    # 1. Commit the plan file (preserve state)
-    subprocess.run(
-        ["git", "add", str(ROOT / ".factory" / "artifacts" / "implementation-plan.md")],
-        cwd=str(ROOT), capture_output=True, timeout=30,
-    )
-    subprocess.run(
-        ["git", "commit", "-m", "plan: auto-checkpoint before campaign"],
-        cwd=str(ROOT), capture_output=True, timeout=30,
-    )
-    # 2. Revert any other uncommitted changes
-    subprocess.run(
-        ["git", "checkout", "--", "."],
-        cwd=str(ROOT), capture_output=True, timeout=30,
-    )
-    # 3. Remove untracked files (respecting .gitignore)
-    subprocess.run(
-        ["git", "clean", "-fd"],
-        cwd=str(ROOT), capture_output=True, timeout=30,
-    )
-
-    # Preflight.
-    preflight = run_preflight(ROOT, config, env["runners"])
-    if not preflight.passed:
-        for failure in preflight.failures:
-            print(f"preflight failure: {failure}", file=sys.stderr)
-        return 2
-
-    # The plan must exist.
     try:
-        plan = parse(PLAN_PATH)
-    except (ValueError, OSError) as exc:
-        print(f"run: cannot read plan: {exc}", file=sys.stderr)
-        print("run: create a plan first with 'factory-campaign plan'",
-              file=sys.stderr)
+        base_repairs, max_repairs = repair_limits(config, args.max_repairs)
+    except ValueError as exc:
+        print(f'preflight failure: {exc}', file=sys.stderr)
         return 2
 
     with Lock(ROOT):
-        branch = args.branch or config.get("project", {}).get(
-            "development_branch", "develop")
-        gitutil.switch_branch(ROOT, branch)
-
+        preflight = run_preflight(ROOT, config, env['runners'])
+        if not preflight.passed:
+            for failure in preflight.failures:
+                print(f'preflight failure: {failure}', file=sys.stderr)
+            return 2
+        try:
+            plan = _load_bound_plan(config)
+        except (ValueError, OSError) as exc:
+            print(f'run: {exc}; run factory-campaign plan first', file=sys.stderr)
+            return 2
         roles = apply_roles_override(base_roles, plan.roles_override)
 
         start = time.time()
@@ -1024,6 +960,7 @@ def cmd_run(args, config: dict, env: dict) -> int:
         reason: str | None = None
 
         try:
+            _audit_timeout_fallback(roles.get('audit', {}))
             for round_num in range(1, args.rounds + 1):
                 if time.time() - start > args.timeout:
                     outcome, reason = "interrupted", "campaign timeout"
@@ -1034,8 +971,8 @@ def cmd_run(args, config: dict, env: dict) -> int:
                 # Re-read the plan each round — it may have been
                 # updated by the previous round's checkpoint.
                 try:
-                    plan = parse(PLAN_PATH)
-                except ValueError as exc:
+                    plan = _load_bound_plan(config)
+                except (ValueError, OSError) as exc:
                     outcome = "failed"
                     reason = f"plan parse failed: {exc}"
                     break
@@ -1043,6 +980,11 @@ def cmd_run(args, config: dict, env: dict) -> int:
                 # ── 1. SELECTION ──
                 caps = get_available_capabilities(env["runners"])
                 sel = select(plan.tasks, caps)
+                resume = round_num == 1 and args.resume_task is not None
+                if resume and (sel.status != 'selected' or sel.task_id != args.resume_task):
+                    print(f'Cannot resume task {args.resume_task}: the selector chose '
+                          f'{sel.task_id or sel.status}. Check the plan first.', file=sys.stderr)
+                    return 2
 
                 if sel.status == "work_exhausted":
                     outcome = _finalize_success(
@@ -1069,31 +1011,43 @@ def cmd_run(args, config: dict, env: dict) -> int:
 
                 # ── 2. IMPLEMENTATION + VERIFICATION ──
                 verified = False
+                source_revision = gitutil.current_commit(ROOT)
                 vresult: VerificationResult | None = None
                 last_voutput = ""
                 impl_time_total = 0.0
                 verify_time_total = 0.0
 
-                for attempt in range(1, args.attempts + 1):
-                    impl_start = time.time()
-                    commit, dev_results = run_implementation_phase(
-                        roles, config, args, task, ROOT,
-                        runners=env["runners"],
-                        verification_output=last_voutput,
-                    )
-                    impl_time_total += time.time() - impl_start
-                    round_dev_results.extend(dev_results)
+                # Attempt zero is an explicit, one-shot check of current HEAD.
+                # Never reuse a receipt, auditor result or earlier task status.
+                progress = Progress(protected=protected_paths(config))
+                developer_attempts = 0
+                for attempt in range(0 if resume else 1, args.attempts + 1):
+                    if attempt == 0:
+                        commit = source_revision
+                        print(f'  resume: verifying task {task.id} at {commit} before development',
+                              file=sys.stderr, flush=True)
+                    else:
+                        developer_attempts += 1
+                        if developer_attempts > 1:
+                            progress.escalated = True
+                            print('  recovery: escalating repeated implementation attempts', file=sys.stderr)
+                        impl_start = time.time()
+                        commit, dev_results = run_implementation_phase(
+                            progress.developer_roles(roles), config, args, task, ROOT,
+                            runners=env["runners"],
+                            expected_base=source_revision, verification_output=last_voutput,
+                        )
+                        impl_time_total += time.time() - impl_start
+                        round_dev_results.extend(dev_results)
+                        if not commit:
+                            continue
 
-                    if not commit:
-                        continue
-
-                    round_v_attempts = attempt
-                    _clean_untracked(ROOT)
-                    _clean_verification_dirs(ROOT, config)
+                    source_revision = commit
+                    round_v_attempts += 1
                     verify_start = time.time()
-                    vresult = run_task_verification(
-                        task, env["runners"], ROOT, commit,
-                        config_build_command(config))
+                    with checkout(ROOT, commit) as tested:
+                        vresult = run_task_verification(
+                            task, env['runners'], tested, commit, config_build_command(config))
                     verify_time_total += time.time() - verify_start
 
                     if vresult.exit_code == 0:
@@ -1102,9 +1056,11 @@ def cmd_run(args, config: dict, env: dict) -> int:
                         break
 
                     last_voutput = _format_verification_output(vresult)
-                    print(f"  verification: attempt {attempt} failed "
-                          f"(exit {vresult.exit_code})", file=sys.stderr)
+                    label = 'resume check' if attempt == 0 else f'attempt {attempt}'
+                    print(f'  verification: {label} failed (exit {vresult.exit_code})', file=sys.stderr)
 
+                implementation_summary = (('checked HEAD first; ' if resume else '') +
+                                          f'{developer_attempts} developer attempt(s)')
                 if not verified:
                     # Mark task as blocked and continue to the next task.
                     # A single task failing should not terminate the entire
@@ -1112,24 +1068,17 @@ def cmd_run(args, config: dict, env: dict) -> int:
                     # pick the next pending one. The campaign only ends if ALL
                     # remaining tasks are blocked (selector returns "blocked").
                     task.status = "blocked"
-                    task.evidence = (
-                        f"verification failed after {args.attempts} "
-                        f"attempt(s); last exit "
-                        f"{vresult.exit_code if vresult else 'N/A'}"
-                    )
-                    if plan:
-                        PLAN_PATH.write_text(dump(plan), encoding="utf-8")
-                    # No separate commit — plan update folds into next
-                    # implementation commit via git add -A.
+                    task.evidence = (f'verification failed after {round_v_attempts} check(s); '
+                                     f'last exit {vresult.exit_code}' if vresult else
+                                     'No implementation reached committed verification')
+                    _checkpoint_plan(plan, f'factory: task {task.id} blocked at verification',
+                                     expected_revision=source_revision)
 
                     write_round_scratchpad(
                         ROOT, round_num, args.campaign_id, task,
                         plan_summary=f"Task {task.id}: {task.title}",
-                        implementation_summary=(
-                            f"{round_v_attempts} attempt(s), "
-                            f"developer did not produce verified output"),
-                        verification_summary=(
-                            f"failed after {args.attempts} attempts"),
+                        implementation_summary=implementation_summary,
+                        verification_summary=task.evidence,
                         audit_summary="not reached",
                         repair_summary="",
                         outcome="blocked",
@@ -1148,48 +1097,56 @@ def cmd_run(args, config: dict, env: dict) -> int:
                           f"(verification failed)", file=sys.stderr)
                     continue  # next round, next task
 
+                # Do not present a completion claim to reviewers or repair developers.
+                last_voutput = ''
+
                 # ── 3. AUDIT ──
                 print(f"  audit: running specialist auditors...",
                       file=sys.stderr)
                 audit_start = time.time()
-                report = run_audit_phase(roles, config, args, task, ROOT)
+                report = run_audit_phase(roles, config, args, task, ROOT, commit)
                 audit_time = time.time() - audit_start
                 round_audit_report = report
 
-                escalated = []
-                if report.blockers:
-                    escalated = issue_tracker.add_findings(
-                        report.blockers, round_num)
-                    if escalated:
-                        print(f"  issues: {len(escalated)} issue(s) "
-                              f"ESCALATED", file=sys.stderr)
+                initial_blockers = len(report.blockers)
 
                 # ── 4. REPAIR CYCLE (if BLOCKERs) ──
                 if report.has_blockers:
-                    FINDINGS_PATH.write_text(
-                        f"# Audit findings (round {round_num}, task "
-                        f"{task.id})\n\n{report.raw_report}\n",
-                        encoding="utf-8",
-                    )
                     print(f"  audit: {len(report.blockers)} BLOCKER(s) "
                           f"— entering repair cycle",
                           file=sys.stderr)
 
+                    print(f'  recovery: {progress.observe(report, _repair_tree(source_revision))}', file=sys.stderr)
                     repair_resolved = False
                     repair_time_total = 0.0
-                    for repair_num in range(1, max_repairs + 1):
-                        print(f"  repair {repair_num}/{max_repairs}",
-                              file=sys.stderr)
+                    allowed = base_repairs
+                    while round_repair_cycles < allowed:
+                        if time.time() - start > args.timeout:
+                            outcome, reason = 'interrupted', 'campaign timeout before repair'
+                            break
+                        round_repair_cycles += 1
+                        repair_num = round_repair_cycles
+                        print(f'  repair {repair_num}/{allowed} (hard cap {max_repairs})', file=sys.stderr)
 
-                        repair_ctx = build_repair_context(
-                            report,
-                            verification_output=last_voutput,
-                            repair_attempt=repair_num,
-                        )
-
+                        # A failed committed verification supersedes the older
+                        # revision's audit. Send only the current failure until
+                        # the replacement passes verification and is audited.
                         repair_impl_start = time.time()
+                        if last_voutput:
+                            repair_ctx = (f'## Repair Cycle {repair_num}\nObjective 1: Fix verification of '
+                                          f'{source_revision} without weakening the gate.\n{REPAIR_SCOPE}')
+                        else:
+                            repair_ctx = build_repair_context(report, repair_attempt=repair_num)
+                        if progress.escalated:
+                            print('  recovery: escalated strategy within repair budget', file=sys.stderr)
+                            repair_ctx += progress.guidance()
+                            repair_ctx += _recovery_advice(
+                                progress, roles, config, args, task, ROOT,
+                                repair_ctx + '\n' + last_voutput[:6000],
+                                1 if last_voutput else len(report.blockers))
                         commit, dev_results = run_implementation_phase(
-                            roles, config, args, task, ROOT,
+                            progress.developer_roles(roles), config, args, task, ROOT,
+                            runners=env['runners'], expected_base=source_revision,
                             repair_context=repair_ctx,
                             verification_output=last_voutput,
                         )
@@ -1197,25 +1154,28 @@ def cmd_run(args, config: dict, env: dict) -> int:
                         round_dev_results.extend(dev_results)
 
                         if not commit:
+                            progress.escalated = True
                             print(f"  repair: developer failed",
                                   file=sys.stderr)
                             continue
 
-                        _clean_untracked(ROOT)
-                        _clean_verification_dirs(ROOT, config)
-                        vresult = run_task_verification(
-                            task, env["runners"], ROOT, commit,
-                            config_build_command(config))
+                        source_revision = commit
+                        with checkout(ROOT, commit) as tested:
+                            vresult = run_task_verification(
+                                task, env['runners'], tested, commit, config_build_command(config))
 
                         if vresult.exit_code != 0:
+                            progress.escalated = True
+                            progress.boundary = ()
                             last_voutput = _format_verification_output(vresult)
                             print(f"  repair: verification failed "
                                   f"(exit {vresult.exit_code})",
                                   file=sys.stderr)
                             continue
 
+                        last_voutput = ''
                         report = run_audit_phase(
-                            roles, config, args, task, ROOT)
+                            roles, config, args, task, ROOT, commit)
                         round_audit_report = report
 
                         if not report.has_blockers:
@@ -1225,34 +1185,54 @@ def cmd_run(args, config: dict, env: dict) -> int:
                                   file=sys.stderr)
                             break
 
-                        print(f"  repair: {len(report.blockers)} BLOCKER(s) "
-                              f"remain", file=sys.stderr)
+                        at_limit = repair_num == allowed < max_repairs
+                        summary = progress.observe(report, _repair_tree(commit), at_limit=at_limit)
+                        print(f'  recovery: {summary}', file=sys.stderr)
+                        print(f'  repair: {len(report.blockers)} BLOCKER(s) remain', file=sys.stderr)
+                        if progress.extension:
+                            allowed += 1
+                            print(f'  recovery: {progress.extension}; earned repair {allowed}/{max_repairs}',
+                                  file=sys.stderr)
 
-                    round_repair_cycles = max_repairs
+                    if outcome == 'interrupted':
+                        break
 
                     if not repair_resolved:
-                        task.status = "blocked"
-                        task.evidence = (
-                            f"verification passed but audit BLOCKERs "
-                            f"unresolved after {max_repairs} repair cycles"
-                        )
-                        if plan:
-                            PLAN_PATH.write_text(dump(plan), encoding="utf-8")
-                        # No separate commit — plan update folds into next
-                        # implementation commit via git add -A.
+                        round_v_passed = vresult.exit_code == 0
+                        if round_v_passed:
+                            verification = f'passed on {vresult.runner}'
+                            audit_status = f'{len(report.blockers)} BLOCKERs unresolved'
+                            if progress.boundary:
+                                audit_status += '; protected references require operator review'
+                                print(f'  recovery: {audit_status}', file=sys.stderr)
+                        else:
+                            verification = f'failed on {vresult.runner} (exit {vresult.exit_code})'
+                            audit_status = 'not reached on latest repair'
+                            round_audit_report = None
+                        stop = 'hard cap' if round_repair_cycles == max_repairs else 'no qualifying progress'
+                        print(f'  repair: stopped after {round_repair_cycles} cycles ({stop})', file=sys.stderr)
+                        task.status = 'blocked'
+                        task.evidence = (f'verification {verification}; audit {audit_status} '
+                                         f'after {round_repair_cycles} repair cycles ({stop})')
+                        _checkpoint_plan(plan, f'factory: task {task.id} blocked during repair',
+                                         expected_revision=source_revision)
+                        escalated = []
+                        if round_v_passed:
+                            escalated = issue_tracker.add_findings(report.blockers, round_num,
+                                                                   task_id=task.id)
 
                         write_round_scratchpad(
                             ROOT, round_num, args.campaign_id, task,
                             plan_summary=f"Task {task.id}",
-                            implementation_summary=f"{round_v_attempts} attempt(s)",
-                            verification_summary=f"passed on {vresult.runner}",
-                            audit_summary=f"{len(report.blockers)} BLOCKERs unresolved",
-                            repair_summary=f"{max_repairs} cycles, unresolved",
+                            implementation_summary=implementation_summary,
+                            verification_summary=verification,
+                            audit_summary=audit_status,
+                            repair_summary=f'{round_repair_cycles} cycles, unresolved ({stop})',
                             outcome="blocked",
                             issues_summary=issue_tracker.summary(),
                         )
 
-                        if issue_tracker.has_escalations:
+                        if escalated:
                             outcome = "escalated"
                             reason = (f"issue(s) escalated after "
                                       f"{args.escalation_threshold} "
@@ -1278,37 +1258,26 @@ def cmd_run(args, config: dict, env: dict) -> int:
                         continue  # next round, next task
 
                 # ── 5. CHECKPOINT ──
-                if report.conflicts:
-                    FINDINGS_PATH.write_text(
-                        f"# Audit findings (round {round_num}, task "
-                        f"{task.id})\n\n{report.raw_report}\n\n"
-                        f"## Conflict Resolutions\n\n"
-                        + "\n".join(f"- {c.note}" for c in report.conflicts),
-                        encoding="utf-8",
-                    )
+                task.status = 'completed'
+                task.evidence = f'provisional verification exit 0 on {vresult.runner} at {commit}'
 
-                # Only verified, audited work is complete. In particular, a
-                # failed repair judge must leave this task selectable on restart.
-                task.status = "completed"
-                task.evidence = (f"verification exit {vresult.exit_code} "
-                                 f"on {vresult.runner}")
-                PLAN_PATH.write_text(dump(plan), encoding="utf-8")
+                # Freeze the completed ledger before final release verification;
+                # no commit may follow the independent review of this revision.
+                if all(t.status == 'completed' for t in plan.tasks):
+                    plan.status = 'complete'
+                _checkpoint_plan(plan, f'factory: task {task.id} round {round_num}',
+                                 expected_revision=commit)
 
-                # No separate checkpoint commit — the plan file update
-                # will be folded into the next implementation commit via
-                # git add -A. This prevents plan-only commits (noise).
-                # The campaign reads the plan from disk, not git, so it
-                # works correctly without committing every status update.
-
-                audit_summary = ("No BLOCKERs" if not report.has_blockers
-                                 else f"{len(report.blockers)} BLOCKER(s) "
+                if any(issue.task_id == task.id for issue in issue_tracker.open_issues):
+                    issue_tracker.add_findings([], round_num, task_id=task.id)
+                audit_summary = ("No BLOCKERs" if not initial_blockers
+                                 else f"{initial_blockers} initial BLOCKER(s) "
                                       f"resolved in {round_repair_cycles} "
                                       f"repair cycle(s)")
                 write_round_scratchpad(
                     ROOT, round_num, args.campaign_id, task,
                     plan_summary=f"Task {task.id}: {task.title}",
-                    implementation_summary=f"{round_v_attempts} attempt(s), "
-                                           f"verified on {vresult.runner}",
+                    implementation_summary=implementation_summary,
                     verification_summary=f"exit {vresult.exit_code}, passed",
                     audit_summary=audit_summary,
                     repair_summary=(f"{round_repair_cycles} cycle(s)"
@@ -1345,17 +1314,19 @@ def cmd_run(args, config: dict, env: dict) -> int:
                 # If so, finalize immediately rather than waiting for
                 # the next round's selection.
                 try:
-                    post_plan = parse(PLAN_PATH)
+                    post_plan = _load_bound_plan(config)
                     post_sel = select(post_plan.tasks, caps)
                     if post_sel.status == "work_exhausted":
                         outcome = _finalize_success(
                             post_plan, config, env, args, roles)
                         reason = "all tasks complete after checkpoint"
                         break
-                except ValueError:
-                    pass  # Plan might be corrupt — let next round handle
+                except ValueError as exc:
+                    raise RecoveryError(f'Cannot validate checkpoint: {exc}') from exc
 
-        except JudgeError as exc:
+        except (JudgeError, AuditError, RecoveryError, OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            # An incomplete decision is not evidence about the submitted code. Leave
+            # the ledger unchanged so the next run can select this task again.
             outcome, reason = 'infrastructure_failure', str(exc)
         except KeyboardInterrupt:
             outcome, reason = "interrupted", "process interrupted"
@@ -1386,6 +1357,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--timeout", type=int, default=None)
         p.add_argument("--escalation-threshold", type=int, default=None)
 
+    sub.add_parser('check', help='check launch prerequisites without starting a campaign')
+
     # plan subcommand
     plan_p = sub.add_parser("plan", help="create or refresh the plan")
     plan_p.add_argument("--campaign-id", default="plan")
@@ -1396,7 +1369,11 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--campaign-id", required=True)
     run_p.add_argument("--rounds", type=int, default=None)
     run_p.add_argument("--attempts", type=int, default=None)
-    run_p.add_argument("--max-repairs", type=int, default=None)
+    run_p.add_argument('--max-repairs', type=int, default=None,
+                       help='Lower the per-task hard cap (including progress extensions); 0 disables repairs')
+    run_p.add_argument('--resume-task', type=int, metavar='ID',
+                       help='If ID is selected first, reverify current HEAD before development; '
+                            'always audit afresh on success. Refuse a different selection.')
     add_common(run_p)
 
     return parser
@@ -1407,22 +1384,32 @@ def main(argv: list[str] | None = None) -> int:
     config = load_config()
     env = load_environment(ENV_PATH)
 
+    if args.command == 'check':
+        return cmd_check(config, env)
+
     camp = config.get("campaign", {})
     if args.timeout is None:
         args.timeout = camp.get("default_timeout", 21600)
     if args.escalation_threshold is None:
         args.escalation_threshold = config_escalation_threshold(config)
 
+    if args.branch and args.branch != config['project']['development_branch']:
+        print('preflight failure: --branch must match the configured development branch', file=sys.stderr)
+        return 2
+
     if args.command == "plan":
-        return cmd_plan(args, config, env)
+        try:
+            return cmd_plan(args, config, env)
+        except KeyboardInterrupt:
+            print('\nPlanning interrupted. Run factory-campaign check before retrying.',
+                  file=sys.stderr)
+            return 130
 
     if args.command == "run":
         if args.rounds is None:
             args.rounds = camp.get("default_rounds", 20)
         if args.attempts is None:
             args.attempts = camp.get("default_attempts", 3)
-        if args.max_repairs is None:
-            args.max_repairs = config_max_repairs(config)
         return cmd_run(args, config, env)
 
     return 1

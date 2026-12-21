@@ -85,3 +85,4 @@ src/*/SUBSYSTEM-*.md
 src/*/subsystem-study-*.md
 .factory/patches/
 .factory-worktrees/
+.factory-sandboxes/

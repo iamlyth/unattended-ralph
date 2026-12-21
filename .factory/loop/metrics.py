@@ -171,8 +171,7 @@ class MetricsLog:
                     if precision < 0.5:
                         parts.append(
                             f"\n> **⚠ {name}** has low precision ({precision:.0%}). "
-                            f"Consider tightening its prompt or skipping it "
-                            f"next round via `roles_override`.\n"
+                            f"Review overlapping findings. Do not skip required audits.\n"
                         )
             parts.append("")
 

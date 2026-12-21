@@ -7,6 +7,8 @@ recommendations the planner can turn into tasks.
 
 ## Instructions
 
+Adapt these example searches to the project's source paths and languages.
+
 1. **Scan for hacks and quick fixes:**
    ```
    grep -rn 'TODO\|FIXME\|HACK\|XXX\|WORKAROUND\|TEMP\|KLUDGE' src/
@@ -38,7 +40,7 @@ recommendations the planner can turn into tasks.
 
 4. **Scan for duplicated logic:**
    - Similar function patterns that could share a helper
-   - Repeated DBus call patterns
+   - Repeated service call patterns
    - Repeated error-handling blocks
    - Similar test setup code
 

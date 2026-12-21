@@ -8,10 +8,12 @@ authority enrollment, no signed trust chain. Any failure is reported as
 from __future__ import annotations
 
 import os
-import subprocess
+import shlex
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .gitutil import run_git as _git
 from .runner import check_runner_available
 
 PLACEHOLDER_MARKER = "SPEC_PENDING_HUMAN_SUPPLY"
@@ -22,16 +24,15 @@ class PreflightResult:
     failures: list[str] = field(default_factory=list)
 
 
-def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=str(root),
-                          capture_output=True, text=True, timeout=30)
-
 def _check_spec(root: Path, config: dict, failures: list[str]) -> None:
     spec_rel = config.get("project", {}).get("spec")
     if not spec_rel:
         failures.append("config.toml has no project.spec path")
         return
     spec = root / spec_rel
+    if Path(spec_rel).is_absolute() or '..' in Path(spec_rel).parts or spec.resolve() != spec.absolute():
+        failures.append('project.spec must be a repository-relative path without symlinks')
+        return
     if not spec.is_file():
         failures.append(f"spec file does not exist: {spec_rel}")
         return
@@ -59,6 +60,10 @@ def _check_branch(root: Path, config: dict, failures: list[str]) -> None:
         failures.append("development branch is not clean (uncommitted changes)")
     if _git(root, "log", "--oneline", "-1").returncode != 0:
         failures.append("development branch has no commits")
+    for identity in ('GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT'):
+        if _git(root, 'var', identity).returncode:
+            failures.append('Git identity unavailable; configure user.name and user.email in the launch shell')
+            break
 
 
 def _check_runners(runners: list, failures: list[str]) -> None:
@@ -74,9 +79,20 @@ def _check_verification(root: Path, config: dict, failures: list[str]) -> None:
     if not cmd:
         failures.append("config.toml has no verification.command")
         return
+    if isinstance(cmd, str):
+        try:
+            cmd = shlex.split(cmd)
+        except ValueError:
+            cmd = []
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(arg, str) for arg in cmd):
+        failures.append('invalid verification.command')
+        return
     path = Path(cmd[0])
     if not path.is_absolute():
         path = root / path
+        if '..' in path.parts or path.resolve() != path.absolute():
+            failures.append('verification executable cannot use traversal or symlinks')
+            return
     if not path.is_file():
         failures.append(f"verification command does not exist: {cmd[0]}")
     elif not os.access(str(path), os.X_OK):
@@ -88,8 +104,14 @@ def _check_plan(root: Path, config: dict, failures: list[str]) -> None:
     if not plan_rel:
         failures.append("config.toml has no project.plan path")
         return
+    if plan_rel != '.factory/artifacts/implementation-plan.md':
+        failures.append('project.plan must point to .factory/artifacts/implementation-plan.md')
+        return
     # OK if it does not exist yet; the first planning round creates it.
-    if (root / plan_rel).exists() and not (root / plan_rel).is_file():
+    path = root / plan_rel
+    if path.is_symlink() or path.parent.resolve() != path.parent.absolute():
+        failures.append(f"plan path must not use symlinks: {plan_rel}")
+    elif path.exists() and not path.is_file():
         failures.append(f"plan path exists but is not a file: {plan_rel}")
 
 
@@ -99,7 +121,11 @@ def run_preflight(root: str | Path, config: dict, runners: list) -> PreflightRes
     failures: list[str] = []
     _check_spec(root, config, failures)
     _check_branch(root, config, failures)
-    _check_runners(runners, failures)
+    harness = config.get("harness", {}).get("command", "pi2")
+    if not shutil.which(harness):
+        failures.append(f"harness not executable: {harness}; launch from the desktop shell outside Pi2")
     _check_verification(root, config, failures)
     _check_plan(root, config, failures)
+    if not failures:
+        _check_runners(runners, failures)
     return PreflightResult(passed=not failures, failures=failures)

@@ -35,6 +35,7 @@ class Plan:
     status: str = "active"
     roles_override: dict = field(default_factory=dict)
     tasks: list[Task] = field(default_factory=list)
+    spec_sha256: str = ""
 
     @property
     def task_ids(self) -> set[int]:
@@ -97,6 +98,7 @@ def parse(plan_path: str | Path) -> Plan:
     plan = Plan(
         spec_path=fm.get("spec_path", ""),
         spec_commit=fm.get("spec_commit", ""),
+        spec_sha256=fm.get("spec_sha256", ""),
         base_commit=fm.get("base_commit", ""),
         status=fm.get("status", "active"),
     )
@@ -238,6 +240,8 @@ def dump(plan: Plan) -> str:
     lines.append("---")
     lines.append(f"spec_path: {plan.spec_path}")
     lines.append(f"spec_commit: {plan.spec_commit}")
+    if plan.spec_sha256:
+        lines.append(f"spec_sha256: {plan.spec_sha256}")
     lines.append(f"base_commit: {plan.base_commit}")
     lines.append(f"status: {plan.status}")
     if plan.roles_override:

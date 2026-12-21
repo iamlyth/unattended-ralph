@@ -10,17 +10,19 @@ import subprocess
 from pathlib import Path
 
 
+def run_git(root: str | Path, *args: str, binary: bool = False,
+            data: bytes | None = None, check: bool = False) -> subprocess.CompletedProcess:
+    """Never follow inherited Git overrides or discover a parent checkout."""
+    root = Path(root).resolve()
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    env['GIT_CEILING_DIRECTORIES'] = str(root.parent)
+    return subprocess.run(['git', *args], cwd=root, capture_output=True,
+                          text=not binary, input=data, env=env, check=check, timeout=120)
+
+
 def _git(root: str | Path, *args: str) -> subprocess.CompletedProcess:
-    """Run a git command with sanitized environment."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(root),
-        capture_output=True,
-        text=True,
-        env=env,
-    )
+    return run_git(root, *args)
 
 
 def current_branch(root: str | Path) -> str:
@@ -47,19 +49,47 @@ def is_clean(root: str | Path) -> bool:
     return len(r.stdout.strip()) == 0
 
 
+def commit_staged(root: str | Path, message: str) -> str:
+    """Commit the verified index. Hook and identity errors must stop the campaign."""
+    result = _git(root, 'commit', '-m', message)
+    if result.returncode:
+        raise RuntimeError(f'git commit failed: {result.stderr or result.stdout}')
+    return current_commit(root)
+
+
+def commit_candidate(root: Path, candidate: Path, message: str) -> str:
+    """The orchestrator alone commits the provisional index in a disposable clone."""
+    if root.resolve() == candidate.resolve():
+        raise ValueError('Candidate requires a separate checkout')
+    # Cloning does not inherit a checkout-local desktop identity. Never copy
+    # the rest of the operator's git config (credentials, remote URLs, etc.).
+    for key in ('user.name', 'user.email'):
+        value = _git(root, 'config', '--get', key)
+        if value.returncode == 0:
+            run_git(candidate, 'config', '--local', key, value.stdout.strip(), check=True)
+    return commit_staged(candidate, message)
+
+
+def commit_plan(root: Path, path: Path, message: str) -> str:
+    relative = str(path.relative_to(root))
+    others = _git(root, 'status', '--porcelain', '--', '.', f':(exclude){relative}')
+    if others.returncode or others.stdout:
+        raise RuntimeError('Unexpected changes outside the plan; inspect git status')
+    added = _git(root, 'add', '--', relative)
+    if added.returncode:
+        raise RuntimeError(f'Cannot stage plan: {added.stderr}')
+    if _git(root, 'diff', '--cached', '--quiet').returncode == 0:
+        return current_commit(root)
+    return commit_staged(root, message)
+
+
 def commit_all(root: str | Path, message: str) -> str:
     """Stage all changes and commit. Returns the new commit sha,
     or empty string if there was nothing to commit."""
-    _git(root, "add", "-A")
-    r = _git(root, "commit", "-m", message)
-    if r.returncode == 1:
-        # Nothing to commit — return empty string so the caller knows
-        # no changes were made. This prevents empty commits from being
-        # treated as successful implementations.
-        return ""
-    if r.returncode != 0:
-        raise RuntimeError(f"git commit failed: {r.stderr}")
-    return current_commit(root)
+    run_git(root, 'add', '-A', check=True)
+    if _git(root, 'diff', '--cached', '--quiet').returncode == 0:
+        return ''
+    return commit_staged(root, message)
 
 
 def switch_branch(root: str | Path, branch_name: str) -> None:

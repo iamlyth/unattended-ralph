@@ -41,6 +41,19 @@ class DeveloperProgress(unittest.TestCase):
         self.assertIn('integration judge', log)
         self.assertIn('failed (exit 9)', log)
 
+    def test_invalid_utf8_is_a_process_failure_even_with_valid_stdout(self):
+        for stream in ('stdout', 'stderr'):
+            script = ('sys.stdin.read()\nprint(\'{}\')\n'
+                      f'sys.{stream}.buffer.write(bytes([255]))\n')
+            result, log = self.run_probe('integration judge', 5, script)
+            self.assertEqual(result[1:], (125, '', 'invalid UTF-8 from harness'))
+            self.assertNotIn('finished (exit 0)', log)
+
+    def test_timeout_discards_partial_utf8_without_decoding(self):
+        result, _ = self.run_probe('integration judge', 1,
+            'sys.stdin.read()\nsys.stdout.buffer.write(bytes([226]))\nsys.stdout.flush()\ntime.sleep(4)\n')
+        self.assertEqual(result[1:3], (124, ''))
+
     def test_heartbeat_does_not_restart_timeout(self):
         result, log = self.run_probe('repair: approach-b', 1, 'time.sleep(4)\n')
         self.assertEqual(result[1], 124)

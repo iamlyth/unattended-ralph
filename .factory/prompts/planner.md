@@ -44,28 +44,27 @@ context summary, or completion claim is available or authoritative.
    - `Dependencies:` comma-separated task numbers (optional)
    - `Acceptance:` what must be true for the task to be complete
    - `Verification:` the command(s) to run to verify
-   - `Runner:` the required runner capability (optional, e.g.
-     `physical-controller`) when the task needs testing on remote hardware
+   - `Runner:` the declared capability required for specialized verification
+     (optional)
    - `Evidence:` what the tester/auditor produced (optional)
 5. Task numbers must be unique, increasing, and contiguous. The final task
-   MUST be `## Final documentation and specification audit` and MUST depend
+   MUST be `## Task N: Final documentation and specification audit` (use the
+   actual final number in place of N) and MUST depend
    on every other task.
-6. If a task requires testing on remote hardware (for example a physical
-   controller), set `Runner:` to the required capability so the selector and
-   orchestrator can route it to an available runner.
+6. Set `Runner:` when a task requires a particular environment. Use only
+   declared capabilities. Never remove a required review or verification
+   step to work around an unavailable resource.
 7. Preserve unresolved external or human requirements as explicit findings
    and `blocked` task rows with exact fact references; never let a blocked
    task become passing merely because no model can execute it.
-8. Completed tasks remain in the plan with `Status: completed`.
+8. Never mark work completed. An existing, bound completed task may only
+   retain its status if all fields including evidence remain unchanged.
 
 ## Workspace confinement
 
-Model tool access is enforced, not merely described: only allowlisted inputs
-are readable and only the plan file is writable for you. `.factory-state/`,
-runtime task or memory stores, scratchpads, handoffs, and context summaries
-are unavailable to your tools; `.factory/loop/` and
-`.factory/prompts/` are not readable. Do not attempt to read or write them;
-a denial is the enforcement working, not a tool failure.
+Use the assigned clone and write only the plan file. Do not inspect control
+state, runtime stores, scratchpads, handoffs or prior session summaries.
+Never modify factory controls, role prompts or the frozen specification.
 
 ## Output contract
 

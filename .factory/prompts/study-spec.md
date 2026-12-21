@@ -5,7 +5,7 @@ You are a spec study subagent. Your job is to read the project specification and
 ## Instructions
 
 1. Read the project spec file (referenced in `.factory/config.toml` under `[project].spec`).
-2. Read `docs/SPEC.md` and any other spec files in `docs/`.
+2. Follow references to supporting specifications, keeping the configured spec authoritative.
 3. Read `AGENTS.md` and `README.md` for project context.
 4. Produce a report with:
    - **Core requirements**: What the project must do (bullet list).

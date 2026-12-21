@@ -45,14 +45,20 @@ the code more human-readable and easier to understand.
 - **WARN**: Code that could be clearer but is understandable with effort.
 - **INFO**: Minor style observations or suggestions.
 
-## Output format
+## Submission
 
-For each finding, report:
-- **Severity**: Use **BLOCKER** for issues that must be fixed before this
-  task can be considered complete. Use **WARN** for improvements that
-  should be made but are not blocking. Use **INFO** for observations.
-- File and line number
-- Description of the issue
-- Specific recommendation (show the improved code if possible)
+Review the supplied revision independently and read-only. Follow the audit
+contract in context. Call `factory_submit` alone; never print or save a report.
+Submit exactly `complete` (boolean) and `findings` (array). A completed clean
+review is `{"complete":true,"findings":[]}`. If unable to finish, set
+`complete` to false. Include every finding, each with exactly these fields:
 
-If you find no issues, say "No findings." and exit 0.
+- `severity`: `BLOCKER` for required fixes, `WARN` for nonblocking improvements,
+  `INFO` for observations.
+- `path`: one repository-relative path, optionally `:line` or `:start-end`,
+  at most 512 characters. No traversal, backticks or lists.
+- `problem`: nonempty printable single-line text, at most 2000 characters.
+  Give concrete evidence, impact, expected behavior and a focused remedy.
+
+On correction, preserve all findings in order and all valid fields. For a
+field-only retry submit only the requested keys in the updated tool schema.

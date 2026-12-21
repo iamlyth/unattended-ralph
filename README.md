@@ -1,516 +1,214 @@
 # Ralph Software Factory — Minimal
 
-A minimal, autonomous software factory based on the Ralph Wiggum technique.
-The factory builds software from a canonical specification using a fresh-context
-loop with deterministic task selection, a multi-model developer ensemble,
-parallel auditing, and awareness of external test runners. It is
-human-out-of-the-loop: once a campaign starts, it runs to a terminal outcome
-without human intervention.
+Ralph turns a committed product specification into a reviewable plan, then
+implements one eligible task at a time. Fresh agents propose competing patches;
+the Python orchestrator selects tasks, runs real checks and owns every Git
+write. A verified implementation commit is **not** a completed task: independent
+review still has to pass.
 
-The control plane is stdlib-only Python under `.factory/loop/` (12 modules,
-~3,300 lines). It is **stateless** — the plan IS the state. There is no
-control-state file. If a campaign is interrupted, just run it again; it reads
-the plan and picks the next pending task. This mirrors the original Ralph loop:
-`while :; do factory-campaign run; done`.
+## Set up an adopting project
 
-## Prerequisites
+You'll need Git, Python 3.11+ (stdlib only), a Pi 1.8-compatible CLI and access
+to the models you configure. Use a trusted environment for running project
+commands. Disposable clones isolate changes, not arbitrary processes.
 
-- Python 3.11+ (the control plane is stdlib-only)
-- Git
-- An agent CLI (`pi2`, `pi`, or future: `claude`, `codex`)
-- Model provider access (Ollama, OpenAI, Google, etc.)
-- SSH access to runners (optional, only if you declare external runners)
+1. Write `docs/SPEC.md`, replacing the placeholder. Adapt `AGENTS.md` with your
+   build, test and coding conventions.
+2. **Replace `scripts/verify.sh`.** The shipped script is a product placeholder
+   that exits zero. Configure a meaningful, executable full-project check under
+   `[verification].command` in `.factory/config.toml`. Review `build_command`
+   for both local and remote builds. Give each task a real `Verification:` command.
+3. Set `project.development_branch` and `harness.command` in that file. The
+   default harness is `pi2`; a wrapper must support Pi JSON events and load the
+   supplied extension. Review the provider/model choices in `.factory/roles.toml`
+   and the prompts in `.factory/prompts/`.
+4. Replace the example runner in `.factory/environment.toml` or remove **all**
+   `[[runners]]` entries for local-only verification. Every declared runner is
+   checked at preflight.
+5. Remove the example `.factory/artifacts/implementation-plan.md` when starting
+   a new project. It is not a bound plan for your specification. Commit the
+   setup on your configured development branch (`develop` below).
+   Start at the repository root with a clean checkout. Ralph won't switch
+   branches, commit unrelated work, reset files or remove untracked changes.
 
-## Quick start
+## Check, plan, review, run
 
 ```bash
-# 1. Write your product spec
-$EDITOR docs/SPEC.md
+# No agent calls. A missing plan is OK before the first planning pass.
+python3 .factory/bin/factory-campaign check
 
-# 2. Declare runners (if any)
-$EDITOR .factory/environment.toml
+# Create or deliberately refresh the plan. This checkpoints the plan in Git.
+python3 .factory/bin/factory-campaign plan --campaign-id my-project-v1 --branch develop
 
-# 3. Set your verification command and harness
-$EDITOR .factory/config.toml
+# Review .factory/artifacts/implementation-plan.md, especially executable commands.
+python3 .factory/bin/factory-campaign check
 
-# 4. Configure roles and model tiering
-$EDITOR .factory/roles.toml
-
-# 5. Create the plan (manual, independent)
-python3 .factory/bin/factory-campaign plan \
-  --campaign-id my-project-v1 --branch develop \
-  --provider ollama --model deepseek-v4-flash
-
-# 6. Run the implementation loop (stateless, resumable)
-python3 .factory/bin/factory-campaign run \
-  --campaign-id my-project-v1 --rounds 20 --branch develop \
-  --provider ollama --model deepseek-v4-flash --attempts 2 --max-repairs 3
-
-# Interrupted? Just run again — it picks up from the plan.
+# Start implementation separately; run never invokes plan.
+python3 .factory/bin/factory-campaign run --campaign-id my-project-v1 \
+  --branch develop --rounds 20 --attempts 3
 ```
+
+`check` runs preflight and previews selection if a plan exists. It doesn't
+change Git, run product tests or certify model access. `plan` runs studies and
+the planner in an isolated clone. Only a validated ledger comes back. The
+orchestrator binds it to the specification path, Git revision and SHA-256 of
+the file bytes. If the spec changes, review the change and deliberately replan;
+don't patch the digest. `run` requires an existing, matching plan.
 
 ## Workflow
 
-```
-═══════════════════════════════════════════════════════════════════════
-  PHASE 1: PLANNING  (factory-campaign plan — manual, run once)
-═══════════════════════════════════════════════════════════════════════
+```text
+plan   preflight -> parallel studies -> planner -> validate, bind, commit plan
+check  preflight -> validate existing plan and preview selection (no models)
+run    preflight -> load bound plan
+                        |
+                 select eligible task
+                        |
+                 parallel proposals <-----------------------------+
+                        |                                         |
+                 judge ranks patches -> verify in order           |
+                        |                                         |
+                 commit passing patch -> reverify commit          |
+                        |                                         |
+                 independent audits -- blockers, repair allowed --+
+                        |
+                   no blockers -> checkpoint completed -> select again
 
-  ┌─ Study: spec ────────────────────────┐
-  │  (CLI --model)                       │
-  │  Reads docs/SPEC.md                  │      All run in
-  └──────────────────────────────────────┘      parallel
-  ┌─ Study: architecture ────────────────┐      (read-only)
-  │  (CLI --model)                       │
-  │  Reads codebase structure            │
-  └──────────────────────────────────────┘
-  ┌─ Study: bugs ────────────────────────┐
-  │  (CLI --model)                       │
-  │  Runs tests, reads .factory/bugs/    │
-  └──────────────────────────────────────┘
-  ┌─ Study: quality ─────────────────────┐
-  │  (CLI --model)                       │
-  │  Scans for hacks, dead code,         │
-  │  simplification opportunities        │
-  └──────────────────────────────────────┘
-  ┌─ Study: subsystem (auto) ────────────┐
-  │  (CLI --model)                       │  (one per src/ subdir)
-  └──────────────────────────────────────┘
-                    │
-                    ▼
-  ┌─ Planner ────────────────────────────┐
-  │  (CLI --model)                       │
-  │  Synthesizes study reports           │
-  │  Writes implementation-plan.md       │
-  │  Includes code quality cleanup tasks │
-  └──────────────────────────────────────┘
-
-═══════════════════════════════════════════════════════════════════════
-  PHASE 2-6: IMPLEMENTATION LOOP  (factory-campaign run — per round)
-═══════════════════════════════════════════════════════════════════════
-
-  ┌─ SELECT ─────────────────────────────────────────────────────┐
-  │  Deterministic selector (trusted, no model)                  │
-  │  Picks next pending task from plan                           │
-  └──────────────────────────────────────────────────────────────┘
-                    │
-                    ▼
-
-  ┌─ IMPLEMENT: 3 developers in parallel (worktree-isolated) ────┐
-  │                                                              │
-  │  ┌─ approach-a ──────────┐  ┌─ approach-b ──────────┐       │
-  │  │ model: configurable   │  │ model: configurable   │       │
-  │  │ provider: configurable│  │ provider: configurable│       │
-  │  │ "Minimal & direct"    │  │ "Robust & defensive"  │       │
-  │  │ --approve (edits      │  │ --approve (edits      │       │
-  │  │  files, builds,       │  │  files, builds,       │       │
-  │  │  tests in worktree)   │  │  tests in worktree)   │       │
-  │  └───────────────────────┘  └───────────────────────┘       │
-  │                                                              │
-  │  ┌─ approach-c ──────────┐                                  │
-  │  │ model: configurable   │  Each developer gets an isolated │
-  │  │ provider: configurable│  git worktree — real files, real │
-  │  │ "Refactor & reuse"    │  builds, real tests. No sharing. │
-  │  │ --approve             │                                  │
-  │  └───────────────────────┘                                  │
-  │                                                              │
-  │  Harness collects git diff from each worktree as a patch     │
-  └──────────────────────────────────────────────────────────────┘
-                    │
-                    ▼
-
-  ┌─ JUDGE: evaluates patches (read-only, --no-tools) ───────────┐
-  │  model: configurable (e.g. gpt-5.6-sol)                     │
-  │                                                              │
-  │  Patches are included IN the prompt (no file reading).      │
-  │  Judge reads all 3 patches, evaluates against acceptance     │
-  │  criteria, and prints:                                       │
-  │    SELECTED: approach-X                                      │
-  │    FALLBACK: approach-Y, approach-Z                          │
-  │                                                              │
-  │  Single API call — minutes, not hours.                       │
-  └──────────────────────────────────────────────────────────────┘
-                    │
-                    ▼
-
-  ┌─ HARNESS: applies + verifies + commits ──────────────────────┐
-  │  (Python, no model needed — seconds)                         │
-  │                                                              │
-  │  1. git apply approach-X.patch                               │
-  │  2. ./scripts/verify.sh (build + test)                       │
-  │  3. If verification FAILS → try FALLBACK approaches          │
-  │  4. If verification PASSES → git commit                      │
-  │  5. If ALL approaches fail → task marked blocked             │
-  └──────────────────────────────────────────────────────────────┘
-                    │
-              verification passed?
-               /         \
-             No           Yes
-              │             │
-              ▼             ▼
-    try next fallback   ┌─ AUDIT: 8 specialist auditors (parallel) ──┐
-    or mark blocked     │                                            │
-                        │  All read-only, each different focus:      │
-                        │                                            │
-                        │  Priority (highest wins conflicts):        │
-                        │  ┌──────────────────┐  ┌──────────────────┐│
-                        │  │ security    (7)  │  │ functional   (6) ││
-                        │  └──────────────────┘  └──────────────────┘│
-                        │  ┌──────────────────┐  ┌──────────────────┐│
-                        │  │ spec-compl.  (5) │  │ compatibility(4) ││
-                        │  └──────────────────┘  └──────────────────┘│
-                        │  ┌──────────────────┐  ┌──────────────────┐│
-                        │  │ efficiency   (3) │  │ readability  (2) ││
-                        │  └──────────────────┘  └──────────────────┘│
-                        │  ┌──────────────────┐  ┌──────────────────┐│
-                        │  │ simplifier   (1) │  │ linting      (0) ││
-                        │  └──────────────────┘  └──────────────────┘│
-                        │                                            │
-                        │  Each can use a different model/provider.  │
-                        └────────────────────────────────────────────┘
-                              │
-                        BLOCKERs found?
-                         /         \
-                       No           Yes
-                        │             │
-                        ▼             ▼
-                  checkpoint    ┌─ REPAIR CYCLE (up to max_repairs) ─┐
-                  (commit)      │                                     │
-                        │       │  3 developers run AGAIN with        │
-                        ▼       │  BLOCKER findings as context.       │
-                   next round   │  Judge selects best fix.            │
-                                │  Harness applies + verifies.        │
-                                │  Audit re-runs.                     │
-                                │                                     │
-                                │  Still BLOCKERs? → next repair      │
-                                │  All repairs exhausted? → blocked   │
-                                └─────────────────────────────────────┘
-                                          │
-                                    BLOCKERs resolved?
-                                     /         \
-                                   No           Yes
-                                    │             │
-                                    ▼             ▼
-                              blocked      checkpoint
-                                          (commit)
-                                                │
-                                                ▼
-                                           next round
-
-
-═══════════════════════════════════════════════════════════════════════
-  FINALIZATION  (when all tasks completed/blocked)
-═══════════════════════════════════════════════════════════════════════
-
-  ┌─ Overall verification ───────────────────────────────────────┐
-  │  ./scripts/verify.sh (full build + test)                     │
-  └──────────────────────────────────────────────────────────────┘
-                    │
-                    ▼
-  ┌─ Final audit: 8 auditors in parallel ────────────────────────┐
-  │  Reviews entire codebase, not just one task                  │
-  └──────────────────────────────────────────────────────────────┘
-                    │
-                    ▼
-  ┌─ Terminal outcome ───────────────────────────────────────────┐
-  │  success (exit 0)    — all done, audit clean                 │
-  │  findings (exit 1)   — all done, audit found BLOCKERs        │
-  │  blocked (exit 1)    — tasks blocked, can't proceed          │
-  │  escalated (exit 1)  — same issue recurs N times             │
-  │  interrupted (exit 1)— timeout                               │
-  └──────────────────────────────────────────────────────────────┘
+       exhausted attempts or repairs -> checkpoint blocked -> select again
+       no eligible task, unfinished work -> blocked
+       all completed -> configured full check -> fresh full audit -> outcome
 ```
 
-## Two commands
+Ralph uses disposable independent clones for planning, each developer proposal,
+candidate checks, committed verification and each audit. No linked worktrees.
+Rejected proposals never need to be undone in the operator's checkout.
+The final check and full-project review must pass on the same clean commit.
+An incomplete required review is an infrastructure failure, not a clean audit.
+Only `success` means the campaign passed. Budget exhaustion is not success.
+Release, tagging and promotion to `main` remain manual.
 
-The factory has two independent commands:
+## Roles and model selection
 
-### `factory-campaign plan`
+| Role | Shipped responsibilities |
+| --- | --- |
+| Studies | Review the spec, architecture, bugs and quality in parallel, plus discovered subsystems unless paths are explicitly configured. |
+| Planner | Turn study reports into bounded, ordered tasks with dependencies and acceptance criteria. |
+| Developers | Independently solve the **same** task: `approach-a` minimal and direct, `approach-b` defensive, `approach-c` refactor and reuse. Build and test; never commit. |
+| Integration judge | Rank all available patch IDs, best first. If the set is too large, assess every part before ranking; never rank truncated patches. |
+| Auditors | Independently inspect the verified revision. Only exact duplicate blockers are combined by priority. Distinct defects on one file still count. |
 
-Creates or refreshes the plan. Runs study subagents in parallel (spec,
-architecture, bugs, quality, + one per source subsystem), then the planner
-synthesises their reports into the canonical plan. The code quality study
-subagent scans for hacks, dead code, and simplification opportunities — the
-planner creates cleanup tasks from these findings, ensuring the codebase
-improves incrementally over the campaign.
+Default specialist priority, highest first: security, functional,
+spec-compliance, compatibility, efficiency, readability, simplifier, linting.
+Every configured specialist must complete. Repair prompts carry the current
+objectives, not raw review history. Keep operator logs outside agent checkouts.
 
-### `factory-campaign run`
+Set `model`, `provider` and `timeout` per study, developer or auditor in
+`.factory/roles.toml`. `planning.planner_model` selects the planner;
+`implementation.integration_model`, `integration_provider` and
+`integration_timeout` configure the judge. `plan` and `run` accept `--provider`
+and `--model` as defaults, not forced replacements for role overrides.
 
-Runs the implementation loop. Reads the plan, picks the next pending task,
-runs the developer ensemble → judge → harness → audit → repair → checkpoint.
-Repeats for `--rounds` iterations or until all tasks are done. No state file —
-the plan IS the state.
+The judge, auditors and optional recovery planner submit decisions through
+Pi's `factory_submit` tool with role-specific JSON arguments. Printed answers
+don't count. A correctable format error gets one correction turn in the same
+process and timeout. Initial findings and corrections use the same path,
+severity and single-line problem constraints. Python independently validates
+the whole report even if the provider ignores the schema. Only invalid fields
+are requested again when they can be identified safely.
 
-## Multi-model developer ensemble
+This is separate from process recovery:
 
-Three developers independently implement the same task from different
-directions, each in an isolated git worktree:
+- An eligible transient transport error can get one same-provider retry after
+  two seconds within the original deadline.
+- For auditors only, optional `[audit].timeout_fallback` can instead route a
+  pre-submission timeout or unexplained exit 1 to a different provider with its
+  own timeout. Leave the example commented to disable switching. A specialist
+  gets **one** recovery process per audit, never a retry then a switch.
+- No replay of partial or ambiguous decisions, incomplete reviews, or access,
+  authentication or billing failures. See the [protocol and failure rules](docs/FACTORY-LOOP-SPEC.md#7-pi-submissions-and-recovery).
 
-| Approach | Style | Configurable |
-|----------|-------|-------------|
-| approach-a | Minimal & direct — least code, simple solutions | model + provider |
-| approach-b | Robust & defensive — edge cases, input validation | model + provider |
-| approach-c | Refactor & reuse — study existing code, improve as you go | model + provider |
+If a tool name or ID arrives late, Ralph waits for the completed call, assistant
+message and turn results to agree before treating it as investigation. A timeout
+before that confirmation still stops recovery.
 
-Each developer gets a **real, isolated git worktree** where they can edit,
-build, and test independently. The harness collects `git diff` from each
-worktree as a patch.
+### Investigating a stopped audit
 
-The **judge** (a separate model, running with `--no-tools`) evaluates the
-submitted patches and selects one. The harness accepts case-insensitive IDs
-on explicit `SELECTED:` and `FALLBACK:` lines, including bold and inline-code
-formatting. It never infers a decision from commentary or applies an unknown ID.
-
-A malformed answer gets one judge-only retry using the same patches. A second
-invalid decision or a failed judge process ends the campaign with
-`infrastructure_failure`. The task remains available on restart, even if the
-judge failed during repair.
-
-The **harness** applies and verifies ranked candidates in order and commits
-a verified patch. Only after verification and audit does the ledger record
-completion. Exhausted verification attempts still block the task.
-
-## Roles
-
-Roles are fresh-context CLI invocations — no memory, no session resume. Each
-role gets a clean slate every time it runs. Roles are configured in
-`.factory/roles.toml`.
-
-**Planning phase** (`factory-campaign plan`):
-
-| Role | Count | Description |
-|------|-------|-------------|
-| Study subagents | 4 + auto-discovered | Analyse the codebase in parallel (read-only) |
-| Planner | 1 | Synthesises study reports into the canonical plan |
-
-**Implementation loop** (`factory-campaign run`, per round):
-
-| Role | Count | Description |
-|------|-------|-------------|
-| Developers | 3 | Independent implementations in worktrees (with `--approve`) |
-| Judge | 1 | Evaluates patches, selects best (read-only, `--no-tools`) |
-| Auditors | 8 | Parallel specialist review (read-only) |
-
-The eight specialist auditors and their priority (highest wins conflicts):
-
-1. **security** — vulnerabilities, attack surface, input validation
-2. **functional** — does the code actually work
-3. **spec-compliance** — compliance with the project specification
-4. **compatibility** — platform, dependency, and API compatibility
-5. **efficiency** — performance, resource usage, complexity
-6. **readability** — human readability, natural code flow, clear naming
-7. **simplifier** — code complexity reduction, dead code, over-engineering
-8. **linting** — language linting, readability
-
-### Repair cycle (Generator-Critic pattern)
-
-When auditors find BLOCKERs, the repair cycle activates:
-
-1. 3 developers run again with BLOCKER findings as context
-2. Judge selects the best repair patch
-3. Harness applies + verifies
-4. Audit re-runs
-5. Repeat up to `max_repairs` (default 3)
-6. If BLOCKERs persist → task marked `blocked`
-
-Different approaches may be selected for different repair rounds — one model
-might produce the best initial implementation, another the best fix for a
-specific BLOCKER.
-
-### Cross-auditor conflict resolution
-
-When two auditors flag BLOCKER on the same file, the lower-priority BLOCKER is
-downgraded to WARN. Priority order: security > functional > spec-compliance >
-compatibility > efficiency > readability > simplifier > linting.
-
-## Model tiering
-
-Each role in `roles.toml` supports optional `model` and `provider` fields.
-Different roles can use different models and providers:
-
-```toml
-# Developers — different models for different approaches
-[[implementation.developers]]
-name = "approach-a"
-model = "deepseek-v4.1-flash"      # cheap, fast
-provider = "ollama-cloud"
-
-[[implementation.developers]]
-name = "approach-b"
-model = "gpt-5.6-luna"             # stronger reasoning
-provider = "openai-codex"
-
-# Judge — fast model, no tools needed
-integration_model = "gpt-5.6-sol"
-integration_provider = "openai-codex"
-integration_timeout = 3600
-
-# Auditors — split across providers
-[[audit.auditors]]
-name = "security"
-model = "glm-5.3"
-provider = "ollama-cloud"
-
-[[audit.auditors]]
-name = "spec-compliance"
-model = "gpt-5.6-sol"
-provider = "openai-codex"
-```
-
-If no `model` is specified, the CLI `--model` argument is used as fallback.
-If no `provider` is specified, the CLI `--provider` argument is used.
-
-## Configurable harness command
-
-The agent CLI command is configurable in `config.toml`:
-
-```toml
-[harness]
-# "pi2" = pi2 coding agent (default, cloud providers)
-# "pi"  = pi coding agent (offline, local models)
-# Future: "claude", "codex", "antigravity"
-command = "pi2"
-```
-
-This enables using different agent harnesses without changing the control
-plane code.
-
-## Selected approach tracking
-
-The judge reports which approach it selected via `SELECTED: approach-X` in
-its output. The campaign logs this for model comparison:
-
-```
-implementation: applying approach-b (gpt-5.6-luna)
-```
-
-Over multiple rounds, you can track which model produces the best code most
-often — useful for model selection and cost optimization.
-
-## Metrics and feedback
-
-- **Per-round metrics** logged to `.factory-state/metrics.jsonl`: auditor
-  precision, developer rejection rate, repair cycle stats, per-phase time.
-- **Round scratchpads** written to `.factory-state/rounds/N.md`: structured
-  summary after each round. Last 3 fed to the planner.
-- **Accumulating issue tracker** at `.factory-state/issues.json`: tracks
-  BLOCKER findings across rounds. Same issue recurring N times → campaign
-  terminates as `escalated`.
-- **Selected approach tracking**: which model won each round, for model
-  comparison.
-
-## Code quality (entropy prevention)
-
-Without cleanup, every campaign adds code but never removes it — complexity
-grows monotonically until the factory chokes on its own output. Two mechanisms
-create a **negative feedback loop**:
-
-1. **Code quality study subagent** (proactive) — scans the entire codebase
-   during planning for hacks, dead code, duplication, and simplification
-   opportunities. The planner creates cleanup tasks from HIGH/MEDIUM findings.
-
-2. **Simplifier auditor** (reactive) — reviews each task's changes for
-   unnecessary complexity, dead code, and over-engineering. BLOCKERs force
-   the developer to simplify.
-
-Together, they ensure the codebase reaches equilibrium rather than growing
-forever.
-
-## Runner setup
-
-External runners are declared in `.factory/environment.toml` with an SSH
-transport, a working directory, and the capabilities they provide:
-
-```toml
-[[runners]]
-name = "dev-runner-vm"
-transport = "ssh"
-ssh_config_alias = "dev-runner"
-working_directory = "/srv/dev-runner/workspaces/my-project"
-capabilities = ["kernel-uinput", "systemd-user"]
-```
-
-SSH config and keys live outside the repository (e.g. in `.factory/ssh/`,
-gitignored). An empty runners section means all verification runs locally.
-Runner-dependent tasks run on the declared runner; an unreachable runner marks
-the task `blocked`, never a silent skip or fake pass.
-
-## Configuration files
-
-| File | Purpose |
-|------|---------|
-| `.factory/config.toml` | Project spec, verification command, harness command, campaign defaults |
-| `.factory/environment.toml` | Runner declarations and capabilities |
-| `.factory/roles.toml` | Role definitions, model/provider overrides, subagent prompts |
-| `.factory/prompts/*.md` | Role prompt files (planner, developers, judge, auditors, studies) |
-| `docs/SPEC.md` | The product specification (source of truth, never edited during implementation) |
-| `docs/FACTORY-LOOP-SPEC.md` | The factory loop specification |
-
-## File layout
-
-```
-.factory/
-  bin/factory-campaign       # CLI entrypoint (plan / run)
-  loop/                      # Control plane (12 Python modules, stdlib-only)
-    campaign.py              # Orchestrator: auto-clean, plan-once, implementation loop
-    parallel.py              # Parallel subagent execution, os.killpg, audit parsing
-    plan_parser.py           # Plan parser with roles_override support
-    selector.py              # Deterministic task selection
-    runner.py                # SSH runner verification with nix-shell wrapping
-    preflight.py             # Pre-campaign checks
-    metrics.py               # Per-round metrics tracking and JSONL logging
-    issues.py                # Issue tracker and round scratchpad I/O
-    gitutil.py               # Git operations
-    lock.py                  # Campaign lock (prevents concurrent runs)
-    state.py                 # State dataclass (used by metrics/issues)
-    __init__.py              # Package exports
-  prompts/                   # Role prompt files
-    planner.md               # Planner
-    developer-a.md           # Minimal & direct approach
-    developer-b.md           # Robust & defensive approach
-    developer-d.md           # Refactor & reuse approach (used by approach-c)
-    integration-developer.md # Judge (evaluator, no tools)
-    auditor-security.md      # 8 specialist auditors
-    auditor-functional.md
-    auditor-spec.md
-    auditor-compatibility.md
-    auditor-efficiency.md
-    auditor-readability.md
-    auditor-simplifier.md
-    auditor-linting.md
-    study-spec.md            # Study subagents
-    study-architecture.md
-    study-bugs.md
-    study-quality.md
-    study-subsystem.md
-  config.toml                # Project configuration + harness command
-  environment.toml           # Runner declarations
-  roles.toml                 # Role structure, model/provider tiering
-  ssh/                       # SSH config and keys (gitignored)
-  patches/                   # Developer patches (gitignored, temporary)
-  artifacts/                 # Plan and audit artifacts
-  worktrees/                 # Developer worktrees (gitignored, temporary)
-```
-
-## Recovery
-
-The campaign is **stateless**. Recovery is derived from Git and the plan:
-
-- A clean committed task resumes from the next deterministic task.
-- An interrupted campaign resumes by just running again.
-- The campaign auto-cleans before preflight: commits the plan file, reverts
-  other changes, removes untracked files. No manual cleanup needed.
-- Recovery never resets, discards, or silently overwrites dirty work.
-
-## Release
-
-Release is manual. After the campaign reports a terminal outcome, review the
-configured development branch and promote to `main`:
+From the operator checkout, inspect recent failed specialist results:
 
 ```bash
-git switch main
-git merge --no-ff <development-branch>
-git tag vX.Y.Z
+tail -n 8 .git/factory-audit-failures.jsonl
 ```
 
-There is no automatic push, tag, or promotion.
+Match `task` and `revision` to your run. For example, `issue: path`,
+`field: finding_2_path` and `correction_attempted: true` mean the second
+finding's location still failed validation. `null` means unavailable or
+inapplicable. `terminal_peer` means another required specialist could not
+recover. `provider_switch` records the decision to switch, not a successful
+fallback. Elapsed time includes any same-provider retry.
+
+The private file is created on the first failed specialist batch result. It
+contains no findings, tool arguments, transcripts or provider error text.
+It is not copied into disposable clones, consulted by Ralph, or used as
+acceptance evidence. Keep it out of prompts and version control. Rotate or
+remove it while idle if needed. A logging warning doesn't change the verdict.
+
+## Repairs and interrupted runs
+
+The repair policy allows three base repairs and at most six total per task round. A complete audit
+of a newly verified tree at the current limit can earn **one** more cycle for
+qualifying progress, not a fresh budget. Omit `--max-repairs` to use the
+configured policy; `--max-repairs 3` caps it at three and `0` disables repairs.
+Optional `[recovery]` in `.factory/roles.toml` can switch the existing developers
+to a recovery model and request advisory grouping of the current objectives.
+It cannot change the plan or relax checks. See [progress-aware repairs](docs/PROGRESS-AWARE-REPAIRS.md).
+
+After interruption, inspect the checkout, resolve unexpected changes yourself,
+then run `check` and `run` again. Git and the plan determine what remains.
+Don't regenerate the plan on every restart. If a patch was already committed
+but its audit was interrupted, try that clean HEAD first:
+
+```bash
+# Example: check reports task 4 as the next eligible task.
+python3 .factory/bin/factory-campaign run --campaign-id my-project-v1 \
+  --branch develop --resume-task 4
+```
+
+The ID must match the first selection. This neither reopens blocked tasks nor
+checks out an old commit. Passing fresh verification leads to fresh audits;
+failing verification leaves the full developer attempt budget. Later rounds
+start normally.
+
+## Optional SSH runners
+
+Declare capabilities in `.factory/environment.toml`, for example:
+
+```toml
+schema_version = 1
+
+[[runners]]
+name = "device-lab"
+transport = "ssh"
+ssh_config_alias = "test-device"
+working_directory = "/srv/factory-work/my-project"
+capabilities = ["physical-controller"]
+```
+
+Use `Runner: physical-controller` on tasks that require that capability.
+Configure noninteractive SSH and `rsync`; keep keys out of Git. The harness
+looks for `.factory/ssh/ssh_config` then `~/.local/share/pi2-ssh-runner/ssh_config`.
+Provide a dedicated writable absolute directory. Each check uses a new child
+workspace for `rsync`, build and verification, then removes only that child.
+Missing capabilities never become a local pass. SSH reachability alone does
+not verify a task.
+
+## Test the factory
+
+```bash
+python3 -B -m unittest discover -s .factory/tests
+# Optional: Node.js, installed Pi 1.8 CLI and synthetic loopback provider
+python3 -B .factory/tests/pi_submission_smoke.py /path/to/pi/dist/cli.js
+```
+
+These check the control plane, not your product. See the
+[factory loop specification](docs/FACTORY-LOOP-SPEC.md) for plan syntax,
+verification rules, failure handling and configuration.

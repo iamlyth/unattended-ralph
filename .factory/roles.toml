@@ -7,9 +7,9 @@
 # Three phases exist:
 #   1. planning   — study subagents analyse the codebase in parallel, then
 #                   a single planner synthesises their reports into a plan.
-#   2. implementation — developers work on isolated codebase areas in
-#                       parallel, then an integration developer merges
-#                       their proposed changes and commits.
+#   2. implementation — developers propose isolated patches in parallel;
+#                       one integration judge ranks them. Only the
+#                       orchestrator applies candidates and commits.
 #   3. audit      — specialist auditors review the final codebase in
 #                   parallel, each focusing on a different quality axis.
 #
@@ -22,13 +22,13 @@
 #   model       — (optional) model override for this subagent.  If absent,
 #                 the CLI --model argument is used.  Study subagents and
 #                 auditors can use cheaper/faster models (read-only, focused
-#                 tasks); the planner and integration developer should use
+#                 tasks); the planner and integration judge should use
 #                 the strongest model (they synthesize and make decisions).
 #   timeout     — (optional) per-subagent timeout override (seconds)
 #
 # Phase-level model overrides:
 #   planner_model      — model for the planner (strong model recommended)
-#   integration_model  — model for the integration developer (strong model)
+#   integration_model  — model for the integration judge (strong model)
 #
 # If no [[planning.studies]] entries have a `path` field, the harness will
 # auto-discover subsystems by scanning the source tree and generate one
@@ -37,9 +37,9 @@
 # Round-adaptive role selection:
 #   The planner may emit a `roles_override` field in the plan's YAML front
 #   matter (JSON-encoded) to adjust roles for the next round.  Supported
-#   keys: skip_auditors, skip_studies, add_auditors, add_studies,
+#   keys: skip_studies, add_auditors, add_studies,
 #   add_developers, auditor_models, study_models, developer_models,
-#   planner_model.  See docs/FACTORY-LOOP-SPEC.md §4.6.
+#   planner_model. Required specialist reviews cannot be skipped.
 
 # ─── Planning phase ───────────────────────────────────────────────────
 
@@ -80,10 +80,8 @@ description = "Scan for hacks, dead code, duplication, and simplification opport
 #
 # MULTI-APPROACH DEVELOPER PATTERN
 # Multiple developers independently attempt the same task from different
-# directions. The integration developer evaluates all proposals and
-# selects the best one (or merges the best parts). With cheap models like
-# deepseek-v4.1-flash, running 2-4 parallel approaches costs almost nothing
-# and significantly improves quality through competition.
+# directions. A single judge ranks all available proposals, best first.
+# The orchestrator, not the judge, handles application and verification.
 #
 # To control how many approaches run: add or remove [[implementation.developers]]
 # entries below. Each entry is one independent attempt.
@@ -100,9 +98,14 @@ description = "Scan for hacks, dead code, duplication, and simplification opport
 
 [implementation]
 integration_prompt = ".factory/prompts/integration-developer.md"
+integration_review_prompt = ".factory/prompts/integration-review.md"
 integration_model = "gpt-5.6-sol"
 integration_provider = "openai-codex"
+# Part reviews and ranking share this deadline. Bound each judge input
+# in characters and the total number of parts across all candidates.
 integration_timeout = 3600
+judge_context_chars = 96000
+judge_max_parts = 12
 timeout = 3600
 
 [[implementation.developers]]
@@ -132,10 +135,22 @@ provider = "openai-codex"
 # prompt = ".factory/prompts/developer.md"
 # description = "Full-stack developer for the entire codebase"
 
+# Advisory only, on escalation within the current task. By default the
+# planner uses the campaign model and developer assignments stay intact.
+[recovery]
+planner_prompt = ".factory/prompts/recovery-planner.md"
+planner_timeout = 300
+# Optional: set both to route the adviser and escalated developers.
+# provider = "your-recovery-provider"
+# model = "your-recovery-model"
+
 # ─── Audit phase ──────────────────────────────────────────────────────
 
 [audit]
 timeout = 3600
+# Optional single retry for eligible pre-submission failures only. Choose
+# a different provider from the affected specialist. Never replaces a verdict.
+# timeout_fallback = { provider = "alternate-provider", model = "alternate-model", timeout = 3600 }
 
 [[audit.auditors]]
 name = "linting"
